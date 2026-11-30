@@ -17,6 +17,7 @@ from unittest.mock import patch
 import yaml
 
 import dataset_source as source
+from experiment_tracking import add_tracking_arguments
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +46,7 @@ class DatasetSourceTests(unittest.TestCase):
             argparse=argparse, yaml=yaml, os=os,
             DEFAULT_CONFIG=str(PROJECT_ROOT / "config.yaml"),
             DEFAULT_DATA_PATH=str(self.root),
+            add_tracking_arguments=add_tracking_arguments,
             **{name: getattr(source, name) for name in (
                 "add_dataset_arguments", "resolve_dataset_args", "needs_writable_output", "writable_rq_dir",
             )},

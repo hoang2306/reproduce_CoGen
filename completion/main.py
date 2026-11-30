@@ -9,8 +9,6 @@ import random
 import numpy as np
 from torch.utils.data import DataLoader
 from dataset_comp import BundleTrainDataset, BundleDataset, get_features
-from train_vq import Trainer
-from modules.dmbr import DMBR
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_CONFIG = os.path.join(PROJECT_ROOT, "config.yaml")
@@ -18,6 +16,9 @@ DEFAULT_DATA_PATH = os.path.abspath(os.path.join(PROJECT_ROOT, "..", "data"))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 from dataset_source import add_dataset_arguments, resolve_dataset_args, needs_writable_output, writable_rq_dir
+from experiment_tracking import ExperimentTracker, add_tracking_arguments
+from train_vq import Trainer
+from modules.dmbr import DMBR
 
 def set_seed(seed: int):
     random.seed(seed)
@@ -34,6 +35,9 @@ def parse_args():
                         help='path to yaml config file (grouped by dataset)')
     parser.add_argument("--device", type=str, default="cuda:0", help="gpu or cpu")
     add_dataset_arguments(parser, DEFAULT_DATA_PATH)
+    add_tracking_arguments(parser)
+    parser.add_argument('--seed', type=int, default=40, help='random seed')
+    parser.add_argument('--vq_warmup_epochs', type=int, default=20, help='RQ epochs optimizing only VQ loss')
     parser.add_argument('--resume', type=bool, default=True, help='resume from checkpoint')
     parser.add_argument('--num_emb_list', type=int, nargs='+', default=[4096, 4096, 4096, 4096], help='number of embeddings for each embedding space')
     parser.add_argument('--rq_depth', type=int, default=3, help='number of residual quantization layers')
@@ -116,25 +120,33 @@ def parse_args():
 
     return args
 
-if __name__ == '__main__':
+def main():
     args = parse_args()
     if args.train_vq:
         print("[WARNING] --train_vq is deprecated; use --stage rq instead.")
         args.stage = "rq"
 
-    set_seed(40)
+    set_seed(args.seed)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    features = get_features(args.data_path, args.name, device, dataset_dir=args.dataset_dir)
-    bundle_dataset = BundleDataset(
-        args, args.name, device=device
-    )
-    model = DMBR(args, device, features=features)
-    trainer = Trainer(args, model, device)
+    with ExperimentTracker(args, "completion", args.output_dir) as tracker:
+        tracker.config({"runtime/device": str(device), "runtime/torch": torch.__version__,
+                        "runtime/cuda": torch.version.cuda})
+        features = get_features(args.data_path, args.name, device, dataset_dir=args.dataset_dir)
+        bundle_dataset = BundleDataset(args, args.name, device=device)
+        tracker.config({"dataset": {"users": bundle_dataset.num_users, "bundles": bundle_dataset.num_bundles,
+                                    "items": bundle_dataset.num_items,
+                                    "train_samples": len(bundle_dataset.bundle_train_data),
+                                    "val_samples": len(bundle_dataset.bundle_val_data),
+                                    "test_samples": len(bundle_dataset.bundle_test_data),
+                                    "loader_workers": bundle_dataset.train_loader.num_workers},
+                        "features/shapes": [list(feature.shape) if feature is not None else None for feature in features]})
+        model = DMBR(args, device, features=features)
+        trainer = Trainer(args, model, device, tracker=tracker)
 
-    if args.stage == "base":
-        trainer.train(bundle_dataset, run_stage1=True, run_stage2=False)
-    elif args.stage == "rq":
-        trainer.train(bundle_dataset, run_stage1=False, run_stage2=True)
-    elif args.stage == "all":
-        trainer.train(bundle_dataset, run_stage1=True, run_stage2=True)
+        trainer.train(bundle_dataset, run_stage1=args.stage in ("base", "all"),
+                      run_stage2=args.stage in ("rq", "all"))
+
+
+if __name__ == '__main__':
+    main()
  

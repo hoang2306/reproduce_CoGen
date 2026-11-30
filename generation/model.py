@@ -188,7 +188,7 @@ class SetCriterion(nn.Module):
         self.matcher = matcher
         self.ce_loss = nn.CrossEntropyLoss()
         
-    def forward(self, pred_logits, pred_channel_feats, tgt_item_id, tgt_features):
+    def forward(self, pred_logits, pred_channel_feats, tgt_item_id, tgt_features, return_components=False):
         """
         pred_channel_feats: 模型生成的 Continuous Latent：[B,4,4,D]
         tgt_features:  Ground Truth 的 Item Embedding (需要 detach) [B,4,4,D]
@@ -211,8 +211,11 @@ class SetCriterion(nn.Module):
             loss_reg_list.append(loss_reg)
             
         total_loss = torch.stack(loss_ce_list).mean() 
-        + 5.0 * torch.stack(loss_reg_list).mean()
-        
+        # Preserve the existing CE-only optimization objective. The previous
+        # standalone '+ 5.0 * ...' expression did not contribute to total_loss.
+        if return_components:
+            return total_loss, {"cross_entropy": total_loss.detach(),
+                                "feature_mse": torch.stack(loss_reg_list).mean().detach()}
         return total_loss
 
 

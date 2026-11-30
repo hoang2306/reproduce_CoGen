@@ -7,6 +7,7 @@ import random
 import numpy as np
 import torch
 import datetime
+import time
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -18,6 +19,7 @@ if PROJECT_ROOT not in sys.path:
 DEFAULT_CONFIG = os.path.join(PROJECT_ROOT, "config.yaml")
 DEFAULT_DATA_PATH = os.path.abspath(os.path.join(PROJECT_ROOT, "..", "data"))
 from dataset_source import add_dataset_arguments, resolve_dataset_args, artifact_path
+from experiment_tracking import ExperimentTracker, add_tracking_arguments
 
 # 自定义模块导入 (假设这些文件在当前或父目录下可用)
 from dataset_gene import BundleBertDataset
@@ -87,7 +89,8 @@ def get_grouped_params(model, learning_rate, weight_decay):
     return optimizer_grouped_parameters
 
 
-def evaluate(model, test_dataloader, id_corpus, device, logger, dataset_config):
+def evaluate(model, test_dataloader, id_corpus, device, logger, dataset_config, tracker=None, epoch=0):
+    evaluation_started = time.perf_counter()
     model.eval()
     logger.info(f"Starting evaluation on {len(test_dataloader.dataset)} samples...")
     
@@ -135,8 +138,18 @@ def evaluate(model, test_dataloader, id_corpus, device, logger, dataset_config):
     logger.info(f"Recall:    {avg_recall:.4f}")
     logger.info(f"Precision: {avg_precision:.4f}")
     
-    _, _, prec, recall, ndcg, mrr, _, _, _, _ =print_all_metrics_new("ifashion", res, 1) 
-    _, _, prec, recall, ndcg, mrr, _, _, _, _ =print_all_metrics_new("ifashion", res, 5) 
+    evaluation_metrics = {"test/item_recall": avg_recall, "test/item_precision": avg_precision,
+                          "test/samples": len(res)}
+    for topk in (1, 5):
+        if any(groundtruth for groundtruth, _ in res):
+            _, _, prec, recall, ndcg, mrr, jacc, count, _, _ = print_all_metrics_new(dataset_config.data_name, res, topk)
+            evaluation_metrics.update({f"test/{metric}@{topk}": float(value / count)
+                                       for metric, value in (("precision", prec), ("recall", recall),
+                                                             ("ndcg", ndcg), ("mrr", mrr),
+                                                             ("mean_jaccard", jacc), ("diversity_score", -jacc))})
+    evaluation_metrics["time/evaluation_seconds"] = time.perf_counter() - evaluation_started
+    if tracker is not None:
+        tracker.log(evaluation_metrics, epoch=epoch, phase="initial_evaluation" if epoch == 0 else "evaluation")
     model.train() # 切回训练模式
     return avg_recall
 
@@ -151,6 +164,10 @@ def parse_args():
     parser.add_argument("--checkpoint_dir", type=str, default="./checkpoints", help="Directory to save models")
     parser.add_argument("--note", type=str, default="", help="Custom note to write into the log file (e.g. experiment description)")
     add_dataset_arguments(parser, DEFAULT_DATA_PATH)
+    add_tracking_arguments(parser)
+    parser.add_argument('--epochs', type=int, default=50, help='training epochs')
+    parser.add_argument('--val_epoch', type=int, default=2, help='epochs between evaluations')
+    parser.add_argument('--num_workers', type=int, default=10, help='data loader workers')
     parser.add_argument('--rq_dir', '--rq-dir', default=None,
                         help='folder containing exported codebooks.pt, bundle_pool.pt and item_ids.pt')
     parser.add_argument('--lr', type=float, default=5e-4, help='learning rate')
@@ -184,7 +201,17 @@ def main():
 
     device_str = args.device if torch.cuda.is_available() else "cpu"
     device = torch.device(device_str)
+    args.stage = "generation"
+    with ExperimentTracker(args, "generation", args.checkpoint_dir) as tracker:
+        tracker.set_stage("generation")
+        tracker.config({"runtime/device": str(device), "runtime/torch": torch.__version__,
+                        "runtime/cuda": torch.version.cuda,
+                        "generation/feature_mse_optimization_weight": 0.0,
+                        "generation/inference_beam_size": 5})
+        run_training(args, device, tracker)
 
+
+def run_training(args, device, tracker):
     if not os.path.exists(args.checkpoint_dir):
         os.makedirs(args.checkpoint_dir)
         
@@ -202,29 +229,38 @@ def main():
     logger.info("Loading datasets...")
     train_data = BundleBertDataset(data_name=args.name, phase="train", data_dir=args.dataset_dir)
     test_data = BundleBertDataset(data_name=args.name, phase="test", data_dir=args.dataset_dir)
+    tracker.config({"dataset": {"users": train_data.user_num, "bundles": train_data.bundle_num,
+                                "items": train_data.item_num, "train_samples": len(train_data),
+                                "test_samples": len(test_data), "history_max_length": train_data.max_len,
+                                "target_max_length": train_data.max_len_target,
+                                "loader_workers": args.num_workers}})
     
     train_dataloader = DataLoader(
         train_data, 
         batch_size=args.batch_size, 
         shuffle=True, 
-        num_workers=10
+        num_workers=args.num_workers
     )
     
     test_dataloader = DataLoader(
         test_data, 
         batch_size=args.batch_size, 
         shuffle=False, 
-        num_workers=10
+        num_workers=args.num_workers
     )
 
     id_corpus_path = artifact_path(args, args.item_ids_file)
     if not os.path.exists(id_corpus_path):
-        logger.error(f"ID Corpus not found at {id_corpus_path}")
-        return
+        raise FileNotFoundError(f"ID Corpus not found at {id_corpus_path}. Train completion RQ first or pass --rq_dir.")
 
     id_corpus = torch.load(id_corpus_path).to(device)
     logger.info("Initializing model...")
     model = PBS_Gen(args, train_data.item_num, device).to(device)
+    tracker.model_info(model)
+    tracker.config({"rq_files": {"item_ids": id_corpus_path,
+                                 "codebooks": artifact_path(args, args.codebook_file),
+                                 "bundle_pool": artifact_path(args, args.aggerator_file)},
+                    "rq/item_ids_shape": list(id_corpus.shape)})
 
     matcher = SetHungarianMatcher()
     criterion = SetCriterion(matcher)
@@ -234,20 +270,25 @@ def main():
         lr=args.lr,
         weight_decay=args.weight_decay
     )
+    tracker.optimizer_info(optimizer)
 
     logger.info("Start Training...")
     best_recall = 0.0
-    val_interval = 2
-    total_epochs = 50
-    evaluate(model, test_dataloader, id_corpus, device, logger, test_data)
+    val_interval = args.val_epoch
+    total_epochs = args.epochs
+    evaluate(model, test_dataloader, id_corpus, device, logger, test_data, tracker, epoch=0)
 
     for epoch in range(total_epochs):
+        epoch_started = time.perf_counter()
+        tracker.phase = "train"
         model.train()
         total_loss = 0.0
+        component_sums = {"cross_entropy": 0.0, "feature_mse": 0.0}
         
         pbar = tqdm(train_dataloader, desc=f"Epoch {epoch+1}/{total_epochs}", leave=True)
         
         for step, batch in enumerate(pbar):
+            batch_started = time.perf_counter()
             B, N = batch["input_b_ids"].shape
             
             input_i_ids = batch['input_i_ids'].to(device)   # [B, N, 4]
@@ -273,29 +314,45 @@ def main():
                 bundle_mask=bundle_mask
             )
             
-            loss = criterion(logits, pred_channel_feats, target_i_ids, target_emb)
+            loss, components = criterion(logits, pred_channel_feats, target_i_ids, target_emb, return_components=True)
             
             loss.backward()
+            diagnostics = tracker.batch_diagnostics(optimizer, device)
             optimizer.step()
             
             current_loss = loss.item()
             total_loss += current_loss
+            for key, value in components.items():
+                component_sums[key] += value.item()
+            tracker.log_batch({"total_loss": current_loss,
+                               **{key: value.item() for key, value in components.items()}},
+                              diagnostics, epoch + 1, step + 1, B, time.perf_counter() - batch_started)
             
             if step % 10 == 0:
                 pbar.set_postfix({"loss": f"{current_loss:.4f}"})
         
         avg_loss = total_loss / len(train_dataloader)
         logger.info(f"Epoch {epoch+1} finished. Avg Loss: {avg_loss:.4f}")
+        tracker.log({"train/epoch/total_loss": avg_loss,
+                     **{f"train/epoch/{key}": value / len(train_dataloader) for key, value in component_sums.items()}},
+                    epoch=epoch + 1)
 
         if (epoch + 1) % val_interval == 0:
             logger.info(f"Running evaluation at epoch {epoch+1}...")
-            curr_recall = evaluate(model, test_dataloader, id_corpus, device, logger, test_data)
+            curr_recall = evaluate(model, test_dataloader, id_corpus, device, logger, test_data, tracker, epoch=epoch + 1)
             
             if curr_recall > best_recall:
                 best_recall = curr_recall
                 best_path = os.path.join(args.checkpoint_dir, "model_best.pt")
                 torch.save(model.state_dict(), best_path)
+                tracker.record_files("best-model", [best_path], metadata={"epoch": epoch + 1,
+                                     "best_test_item_recall": best_recall})
+                tracker.summary({"best/epoch": epoch + 1})
                 logger.info(f"New best model found! (Recall: {best_recall:.4f})")
+            tracker.summary({"best/test/item_recall": best_recall,
+                             "checkpoint/selection_metric": "test/item_recall"})
+        tracker.log({"time/epoch_seconds": time.perf_counter() - epoch_started}, epoch=epoch + 1, phase="train")
+    tracker.summary({"status": "finished", "epochs_completed": total_epochs})
 
 if __name__ == "__main__":
     try:

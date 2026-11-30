@@ -8,7 +8,7 @@ CoGen contains two parts for bundle recommendation:
 ## Install
 
 ```bash
-pip install torch numpy scipy scikit-learn einops pyyaml tqdm
+pip install torch numpy scipy scikit-learn einops pyyaml tqdm wandb
 ```
 
 Use the PyTorch version that matches your CUDA environment.
@@ -79,6 +79,90 @@ If completion used a custom `--output_dir`, pass that folder to generation
 with `--rq_dir "/kaggle/working/my-rq-output"`.
 
 ## Run
+
+### Weights & Biases logging
+
+Both entry points log to W&B **offline by default**, so you can train before
+adding an API key. Install `wandb` in the notebook first:
+
+```python
+%pip install wandb kagglehub
+```
+
+```bash
+!python completion/main.py --name ifashion --stage all --dataset_url "https://www.kaggle.com/datasets/OWNER/DATASET" --wandb_project CoGen --wandb_run_name ifashion-completion
+!python generation/main.py --name ifashion --device cuda:0 --dataset_url "https://www.kaggle.com/datasets/OWNER/DATASET" --wandb_project CoGen --wandb_run_name ifashion-generation
+```
+
+Each invocation creates one run. `--stage all` keeps both completion stages in
+that run with separate `base/...` and `rq/...` metric names. Generation uses
+`generation/...`. Every record includes `stage`, numeric `stage_id`, `phase`,
+`global_step`, stage-local step, and epoch where applicable. `global_step`
+never resets when base switches to RQ. RQ phases distinguish `codebook_init`,
+`warmup` (VQ-only objective), and `finetune` (full objective).
+
+| Logged data | Details |
+| --- | --- |
+| Configuration | Merged YAML + CLI arguments, seed, dataset URL/folder, output paths, batch size, epoch limits, augmentation, RQ settings, loss hyperparameters, optimizer type and group settings |
+| Runtime and data | Python/platform/PyTorch/CUDA versions, actual device, users/bundles/items, train/validation/test sizes where available, feature shapes, actual loader workers; generation history/target lengths and input RQ paths |
+| Model | Total, trainable and frozen parameter counts for each stage; parameter and gradient histograms every 100 steps by default |
+| Completion batch and epoch losses | `total_loss`, `optimization_loss`, `b_loss`, `cl_b_loss`, `vq_loss`; warmup optimizes `vq_loss` even when `total_loss` differs |
+| Completion evaluation | Validation **and** test Recall/NDCG at 5, 10, 20, 40, 80; RQ code collision rate at evaluation intervals |
+| Generation batch and epoch losses | `total_loss`, `cross_entropy`, diagnostic `feature_mse` |
+| Generation evaluation | Initial evaluation at epoch 0 and periodic test item precision/recall; bundle Precision/Recall/NDCG/MRR, mean Jaccard and the existing diversity score at 1 and 5, averaged over valid users (fractions, not percentages) |
+| Optimization and performance | Per-group learning rate, weight decay, epsilon, Adam betas; gradient/parameter L2 norms before the update; batch duration, batch sample count and samples/sec; epoch/evaluation duration and RQ initialization/collision-check duration |
+| GPU and system | Allocated/reserved/peak allocated CUDA memory on logged batches; W&B's standard CPU/RAM/GPU monitoring when supported by the environment |
+| Best results and files | Best metric values, best epoch, checkpoint selection metric, loaded checkpoint path/epoch; saved checkpoint and RQ file paths/sizes, exported tensor shapes |
+| Lifecycle | Run status (`finished`, `failed`, `interrupted`), error type on failure and total runtime; the run is explicitly finalized on success or exceptions |
+
+Generation currently optimizes **cross-entropy only**: the original standalone
+`+ 5.0 * ...` line did not contribute feature MSE to the returned loss. This
+logging change preserves that objective and records feature MSE as a diagnostic,
+with `generation/feature_mse_optimization_weight=0.0` in config.
+The checkpoint selection rules are also preserved: completion uses test
+Recall@10 with test NDCG@10 as a tiebreaker; generation uses test item recall.
+
+Scalar losses/optimizer statistics are logged every step by default. Reduce
+overhead using `--wandb_log_every 10`; turn off histograms with
+`--wandb_watch none`, or change their frequency with `--wandb_watch_freq 500`.
+Epoch and evaluation metrics are always logged regardless of batch sampling.
+`--wandb_mode disabled` disables W&B and does not require its package.
+
+Local W&B logs go under the completion output folder or generation checkpoint
+folder. Use `--wandb_dir /kaggle/working` to choose a common parent folder.
+Checkpoint/RQ **metadata** is always recorded; add `--wandb_log_artifacts` to
+also upload the actual weight/code files (or include them in offline artifact
+records). Use `--wandb_entity`, `--wandb_group`, and `--wandb_tags` to organize runs.
+
+When ready, set your key in a notebook cell and add `--wandb_mode online` to
+the training command. The key is read from the environment, not from config:
+
+```python
+import os
+from getpass import getpass
+
+os.environ["WANDB_API_KEY"] = getpass("W&B API key: ")
+```
+
+For Kaggle Secrets, create a secret named `WANDB_API_KEY`, enable it for the
+notebook and use this cell instead:
+
+```python
+from kaggle_secrets import UserSecretsClient
+import os
+
+os.environ["WANDB_API_KEY"] = UserSecretsClient().get_secret("WANDB_API_KEY")
+```
+
+API keys and secret-like YAML fields are excluded from logged config. Existing
+offline runs can be uploaded later using the local `offline-run-*` folder:
+
+```bash
+wandb sync /kaggle/working/ifashion/pt/wandb/offline-run-...
+```
+
+See the [W&B SDK](https://github.com/wandb/wandb) for authentication and offline
+tracking details. Network access is needed for online logging and syncing.
 
 Train the base completion model:
 

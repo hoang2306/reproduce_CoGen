@@ -7,17 +7,20 @@ import torch.nn as nn
 from tqdm import tqdm
 import torch.nn.functional as F
 import os
+import time
 from datetime import datetime
 from modules.utility import add_unique_index, TransformerEncoder
 from modules.vq import Quantize__share
+from experiment_tracking import ExperimentTracker
 
 
 class Trainer(object):
-    def __init__(self, args, model, device):
+    def __init__(self, args, model, device, tracker=None):
         self.loss_path = "train_loss.json"
         self.metric_path = "metric.txt"
         self.log_path  = "log.txt"
         self.args = args
+        self.tracker = tracker if tracker is not None else ExperimentTracker()
         self.device = device
         self.model = model.to(self.device)
         self.lr = args.lr
@@ -85,6 +88,10 @@ class Trainer(object):
         torch.save(item_ids, os.path.join(self.output_dir, "item_ids.pt"))
         bundle_pool_state = self.model.bundle_pool.state_dict()
         torch.save(bundle_pool_state, os.path.join(self.output_dir, "bundle_pool.pt"))
+        self.tracker.record_files("rq-codes", [os.path.join(self.output_dir, filename) for filename in
+                                  ("codebooks.pt", "item_ids.pt", "bundle_pool.pt")], kind="rq-codes",
+                                  metadata={"codebooks_shape": list(final_codebooks.shape),
+                                            "item_ids_shape": list(item_ids.shape)})
 
     def _init_optimizer(self):
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
@@ -94,6 +101,7 @@ class Trainer(object):
             weight_decay=self.weight_decay
         )
         self.model.train()
+        self.tracker.optimizer_info(self.optimizer)
         print(f"✅ Optimizer initialized with {len(trainable_params)} trainable parameters.")
 
     def _load_checkpoint(self, filename="best_recall_model.pth", required=False):
@@ -101,6 +109,8 @@ class Trainer(object):
         if os.path.exists(ckpt_path):
             checkpoint = torch.load(ckpt_path, map_location=self.device)
             self.model.load_state_dict(checkpoint["model_state_dict"], strict=False)
+            self.tracker.summary({"checkpoint/loaded_path": os.path.abspath(ckpt_path),
+                                  "checkpoint/loaded_epoch": checkpoint["epoch"] + 1})
             print(f"✅ Loaded checkpoint from {ckpt_path} (epoch {checkpoint['epoch']})")
         else:
             message = f"No checkpoint found at {ckpt_path}."
@@ -119,28 +129,41 @@ class Trainer(object):
         save_name = f"{epoch}.pth" if filename is None else filename
         save_path = os.path.join(self.output_dir, save_name)
         torch.save(ckpt, save_path)
+        self.tracker.summary({"best/epoch": epoch + 1})
+        self.tracker.record_files(save_name, [save_path], metadata={"epoch": epoch + 1,
+                                  "best_test_recall@10": self.best_recall_10,
+                                  "best_test_ndcg@10": self.best_ndcg_10})
         print(f"💾 Checkpoint saved: {save_path}")
 
-    def _train_epoch(self, data_loader, use_vq=False, vq_only=False):
+    def _train_epoch(self, data_loader, use_vq=False, vq_only=False, epoch=1):
         self.model.train()
         total_loss = 0
         vq_loss_sum = 0
         b_loss_sum = 0
         cl_b_loss_sum = 0
+        optimized_loss_sum = 0
         num_batches = 0
-        pbar = tqdm(data_loader, desc="Training", leave=False)
-        for batch in pbar:
+        pbar = tqdm(data_loader, desc=f"{self.tracker.stage}: {self.tracker.phase}", leave=False)
+        for batch_index, batch in enumerate(pbar, start=1):
+            batch_started = time.perf_counter()
             batch = [x.to(self.device) for x in batch]
             self.optimizer.zero_grad()
             loss, b_loss, cl_b_loss, vq_loss = self.model(batch, use_vq)
             train_loss = vq_loss if vq_only else loss
             train_loss.backward()
+            diagnostics = self.tracker.batch_diagnostics(self.optimizer, self.device)
             self.optimizer.step()
             total_loss += loss.item()
             vq_loss_sum += vq_loss.item()
             b_loss_sum += b_loss.item()
             cl_b_loss_sum += cl_b_loss.item()
             num_batches += 1
+            optimized_loss_sum += train_loss.item()
+            self.tracker.log_batch(
+                {"total_loss": loss.item(), "optimization_loss": train_loss.item(),
+                 "vq_loss": vq_loss.item(), "b_loss": b_loss.item(), "cl_b_loss": cl_b_loss.item()},
+                diagnostics, epoch, batch_index, int(batch[0].shape[0]), time.perf_counter() - batch_started,
+            )
 
             pbar.set_postfix({
                 "L_total": f"{loss.item():.4f}",
@@ -151,6 +174,8 @@ class Trainer(object):
         print("train loss:",total_loss / num_batches)
 
         avg_losses = {
+            "total_loss": total_loss / num_batches,
+            "optimization_loss": optimized_loss_sum / num_batches,
             "vq_loss": vq_loss_sum / num_batches,
             "b_loss": b_loss_sum / num_batches,
             "cl_b_loss": cl_b_loss_sum / num_batches,
@@ -180,6 +205,7 @@ class Trainer(object):
 
     def train(self, dataset, run_stage1=True, run_stage2=False, stage1_epochs=None, stage2_epochs=None):
         if run_stage1:
+            self.tracker.set_stage("base", self.model)
             use_vq = False  
             train_log = []
             n_epochs = self.epochs if stage1_epochs is None else stage1_epochs
@@ -187,17 +213,21 @@ class Trainer(object):
             self._init_optimizer()  # ensure optimizer matches current trainable params
 
             for epoch in range(0, n_epochs):
+                epoch_started = time.perf_counter()
+                self.tracker.phase = "train"
                 print(f"[Stage1] Epoch {epoch} / {n_epochs}")
-                train_loss = self._train_epoch(dataset.train_loader, use_vq)
+                train_loss = self._train_epoch(dataset.train_loader, use_vq, epoch=epoch + 1)
 
                 avg_losses = {k: (v.item() if torch.is_tensor(v) else float(v)) for k, v in train_loss.items()}
                 train_log.append({"epoch": epoch, **avg_losses})
+                self.tracker.log({f"train/epoch/{key}": value for key, value in avg_losses.items()}, epoch=epoch + 1)
 
                 if (epoch + 1) % self.val_epoch == 0:
                     with open(os.path.join(self.output_dir, self.loss_path), "w") as f:
                         json.dump(train_log, f, indent=2)
 
                     metrics = {}
+                    evaluation_started = time.perf_counter()
                     metrics["val"] = self.test(dataset.val_loader, use_vq)
                     metrics["test"] = self.test(dataset.test_loader, use_vq)
 
@@ -216,28 +246,40 @@ class Trainer(object):
 
                     for topk in [5, 10, 20, 40, 80]:
                         write_log(os.path.join(self.output_dir, self.metric_path), topk, metrics)
+                    self._log_evaluation(metrics, epoch + 1, evaluation_started)
+                self.tracker.log({"time/epoch_seconds": time.perf_counter() - epoch_started}, epoch=epoch + 1, phase="train")
+            self.tracker.summary({"status": "finished", "epochs_completed": n_epochs})
         if run_stage2:
+            self.tracker.set_stage("rq", phase="codebook_init")
+            initialization_started = time.perf_counter()
             self._enter_vq_stage()
+            self.tracker.model_info(self.model)
+            self.tracker.log({"time/codebook_init_seconds": time.perf_counter() - initialization_started})
             use_vq = True
 
             train_log = []
             n_epochs = self.epochs if stage2_epochs is None else stage2_epochs
 
-            vq_warmup_epochs = 20
+            vq_warmup_epochs = self.args.vq_warmup_epochs
             for epoch in range(0, n_epochs):
+                epoch_started = time.perf_counter()
                 vq_only = (epoch < vq_warmup_epochs)
+                self.tracker.phase = "warmup" if vq_only else "finetune"
                 stage_tag = "VQ-warmup" if vq_only else "VQ"
                 print(f"[Stage2-{stage_tag}] Epoch {epoch} / {n_epochs}")
-                train_loss = self._train_epoch(dataset.train_loader, use_vq, vq_only=vq_only)
+                train_loss = self._train_epoch(dataset.train_loader, use_vq, vq_only=vq_only, epoch=epoch + 1)
 
                 avg_losses = {k: (v.item() if torch.is_tensor(v) else float(v)) for k, v in train_loss.items()}
                 train_log.append({"epoch": epoch, **avg_losses})
+                self.tracker.log({**{f"train/epoch/{key}": value for key, value in avg_losses.items()},
+                                  "warmup": int(vq_only)}, epoch=epoch + 1)
 
                 if (epoch + 1) % self.val_epoch == 0:
                     with open(os.path.join(self.output_dir, self.loss_path), "w") as f:
                         json.dump(train_log, f, indent=2)
 
                     metrics = {}
+                    evaluation_started = time.perf_counter()
                     metrics["val"] = self.test(dataset.val_loader, use_vq)
                     metrics["test"] = self.test(dataset.test_loader, use_vq)
 
@@ -256,10 +298,28 @@ class Trainer(object):
 
                     for topk in [5, 10, 20, 40, 80]:
                         write_log(os.path.join(self.output_dir, self.metric_path), topk, metrics)
+                    self._log_evaluation(metrics, epoch + 1, evaluation_started)
+                    if self.tracker.enabled:
+                        collision_started = time.perf_counter()
+                        collision_rate = self._val_epoch()
+                        self.tracker.log({"val/code_collision_rate": collision_rate,
+                                          "time/code_collision_seconds": time.perf_counter() - collision_started}, epoch=epoch + 1)
+                self.tracker.log({"time/epoch_seconds": time.perf_counter() - epoch_started}, epoch=epoch + 1)
             # Load best Stage 2 checkpoint and export codebooks
             self._load_checkpoint("best_recall_model_rq.pth")
             self.save_codes()
+            self.tracker.summary({"status": "finished", "epochs_completed": n_epochs})
         return self.best_recall_10, self.best_ndcg_10
+
+    def _log_evaluation(self, metrics, epoch, started_at):
+        values = {f"{split}/{metric}@{topk}": float(value)
+                  for split, scores in metrics.items() for metric, topks in scores.items()
+                  for topk, value in topks.items()}
+        values["time/evaluation_seconds"] = time.perf_counter() - started_at
+        self.tracker.log(values, epoch=epoch)
+        self.tracker.summary({"best/test/recall@10": self.best_recall_10,
+                              "best/test/ndcg@10": self.best_ndcg_10,
+                              "checkpoint/selection_metric": "test/recall@10 (tie: test/ndcg@10)"})
 
     def test(self, dataloader, user_vq = False):
         tmp_metrics = {}
