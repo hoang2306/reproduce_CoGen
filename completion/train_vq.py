@@ -1,0 +1,391 @@
+import logging
+import json
+import numpy as np
+import torch
+from torch import optim
+import torch.nn as nn
+from tqdm import tqdm
+import torch.nn.functional as F
+import os
+from datetime import datetime
+from modules.utility import add_unique_index, TransformerEncoder
+from modules.vq import Quantize__share
+
+
+class Trainer(object):
+    def __init__(self, args, model, device):
+        self.loss_path = "train_loss.json"
+        self.metric_path = "metric.txt"
+        self.log_path  = "log.txt"
+        self.args = args
+        self.device = device
+        self.model = model.to(self.device)
+        self.lr = args.lr
+        self.epochs = args.epochs
+        self.batch_size = args.batch_size
+        self.num_workers = args.num_workers
+        self.weight_decay = args.weight_decay
+        self.val_epoch = args.val_epoch
+        self.optimizer = optim.AdamW(
+            self.model.parameters(), lr=self.lr, weight_decay=self.weight_decay
+        )
+        self.K = len(args.num_emb_list)
+        self.best_recall_10 = 0.0
+        self.best_ndcg_10  = 0.0
+        self.start_epoch = 0
+        self.best_recall_ckpt = "best_recall_model.pth"
+        self.output_dir = getattr(self.args, "output_dir", self.args.name)
+        os.makedirs(self.output_dir, exist_ok=True)
+        self._init_optimizer()
+
+    def _enter_vq_stage(self):
+        # Load best Stage 1 checkpoint (base model without RQ)
+        self._load_checkpoint("best_recall_model.pth", required=True)
+
+        # Reinitialize RQ and bundle pool for Stage 2.
+        self.model.quantize = Quantize__share(self.args.num_emb_list, self.args.rq_depth, self.args.e_dim).to(self.device)
+        self.model.bundle_pool = nn.ModuleList([
+            TransformerEncoder(conf={
+                "n_layer": 1,
+                "dim": self.args.e_dim,
+                "num_token": self.args.num_token,
+                "device": self.device,
+                "residual": self.args.residual
+            }) for _ in range(self.K)
+        ]).to(self.device)
+
+        # Freeze base model, only train RQ + bundle pool
+        for _, p in self.model.named_parameters():
+            p.requires_grad = False
+        for _, p in self.model.quantize.named_parameters():
+            p.requires_grad = True
+        for _, p in self.model.bundle_pool.named_parameters():
+            p.requires_grad = True
+
+        self._initialize_codebook()
+        self.best_recall_ckpt = "best_recall_model_rq.pth"
+        self.start_epoch = 0
+        self.best_recall_10 = 0.0
+        self.best_ndcg_10 = 0.0
+        self._init_optimizer()
+
+    def save_codes(self):
+        self.model.eval()
+        codebook_list = []
+        with torch.no_grad():
+            for i, vq_layer in enumerate(self.model.quantize.rqs.vq_layers):
+                weight = vq_layer.embeddings.weight.detach().cpu()
+                codebook_list.append(weight)
+
+        final_codebooks = torch.stack(codebook_list, dim=0) 
+        print(final_codebooks.shape)
+        torch.save(final_codebooks, os.path.join(self.output_dir, "codebooks.pt"))
+        _,item_ids_raw = self.model.get_indices()
+        item_ids = item_ids_raw.detach().cpu().long()
+        torch.save(item_ids, os.path.join(self.output_dir, "item_ids.pt"))
+        bundle_pool_state = self.model.bundle_pool.state_dict()
+        torch.save(bundle_pool_state, os.path.join(self.output_dir, "bundle_pool.pt"))
+
+    def _init_optimizer(self):
+        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        self.optimizer = optim.AdamW(
+            trainable_params, 
+            lr=self.lr, 
+            weight_decay=self.weight_decay
+        )
+        self.model.train()
+        print(f"✅ Optimizer initialized with {len(trainable_params)} trainable parameters.")
+
+    def _load_checkpoint(self, filename="best_recall_model.pth", required=False):
+        ckpt_path = os.path.join(self.output_dir, filename)
+        if os.path.exists(ckpt_path):
+            checkpoint = torch.load(ckpt_path, map_location=self.device)
+            self.model.load_state_dict(checkpoint["model_state_dict"], strict=False)
+            print(f"✅ Loaded checkpoint from {ckpt_path} (epoch {checkpoint['epoch']})")
+        else:
+            message = f"No checkpoint found at {ckpt_path}."
+            if required:
+                raise FileNotFoundError(message + " Run --stage base before --stage rq.")
+            print(f"⚠️ {message} Start training from scratch.")
+
+    def _save_checkpoint(self, epoch, filename=None):
+        ckpt = {
+            "epoch": epoch,
+            "model_state_dict": self.model.state_dict(),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "best_recall_10": self.best_recall_10, # 记录当前的最佳Recall
+        }
+        # 如果没传文件名，则按 epoch 命名，否则按指定名称（如 best_recall_model.pth）保存
+        save_name = f"{epoch}.pth" if filename is None else filename
+        save_path = os.path.join(self.output_dir, save_name)
+        torch.save(ckpt, save_path)
+        print(f"💾 Checkpoint saved: {save_path}")
+
+    def _train_epoch(self, data_loader, use_vq=False, vq_only=False):
+        self.model.train()
+        total_loss = 0
+        vq_loss_sum = 0
+        b_loss_sum = 0
+        cl_b_loss_sum = 0
+        num_batches = 0
+        pbar = tqdm(data_loader, desc="Training", leave=False)
+        for batch in pbar:
+            batch = [x.to(self.device) for x in batch]
+            self.optimizer.zero_grad()
+            loss, b_loss, cl_b_loss, vq_loss = self.model(batch, use_vq)
+            train_loss = vq_loss if vq_only else loss
+            train_loss.backward()
+            self.optimizer.step()
+            total_loss += loss.item()
+            vq_loss_sum += vq_loss.item()
+            b_loss_sum += b_loss.item()
+            cl_b_loss_sum += cl_b_loss.item()
+            num_batches += 1
+
+            pbar.set_postfix({
+                "L_total": f"{loss.item():.4f}",
+                "L_vq": f"{vq_loss.item():.4f}",
+                "L_b": f"{b_loss.item():.4f}",
+                "L_cl_b": f"{cl_b_loss.item():.4f}",
+            })
+        print("train loss:",total_loss / num_batches)
+
+        avg_losses = {
+            "vq_loss": vq_loss_sum / num_batches,
+            "b_loss": b_loss_sum / num_batches,
+            "cl_b_loss": cl_b_loss_sum / num_batches,
+        }
+        return avg_losses
+
+    @torch.no_grad()
+    def _val_epoch(self):
+        self.model.eval()
+        codes_seen = set()
+        total = 0
+        _, indices = self.model.get_indices()
+        indices = indices.cpu().numpy()
+        for row in indices:
+            code = "-".join(map(str, row.astype(int)))
+            codes_seen.add(code)
+            total += 1
+        print(total)
+        collision_rate = 1.0 - len(codes_seen) / total if total > 0 else 0.0
+        return collision_rate
+
+    @torch.no_grad()
+    def _initialize_codebook(self):
+        print("Initializing VQ codebook...")
+        self.model.eval()
+        self.model.vq_initialization()
+
+    def train(self, dataset, run_stage1=True, run_stage2=False, stage1_epochs=None, stage2_epochs=None):
+        if run_stage1:
+            use_vq = False  
+            train_log = []
+            n_epochs = self.epochs if stage1_epochs is None else stage1_epochs
+            self.best_recall_ckpt = "best_recall_model.pth"
+            self._init_optimizer()  # ensure optimizer matches current trainable params
+
+            for epoch in range(0, n_epochs):
+                print(f"[Stage1] Epoch {epoch} / {n_epochs}")
+                train_loss = self._train_epoch(dataset.train_loader, use_vq)
+
+                avg_losses = {k: (v.item() if torch.is_tensor(v) else float(v)) for k, v in train_loss.items()}
+                train_log.append({"epoch": epoch, **avg_losses})
+
+                if (epoch + 1) % self.val_epoch == 0:
+                    with open(os.path.join(self.output_dir, self.loss_path), "w") as f:
+                        json.dump(train_log, f, indent=2)
+
+                    metrics = {}
+                    metrics["val"] = self.test(dataset.val_loader, use_vq)
+                    metrics["test"] = self.test(dataset.test_loader, use_vq)
+
+                    current_recall_10 = metrics["test"]["recall"][10]
+                    current_ndcg_10 = metrics["test"]["ndcg"][10]
+
+                    if current_recall_10 > self.best_recall_10:
+                        self.best_recall_10 = current_recall_10
+                        self.best_ndcg_10 = current_ndcg_10
+                        print(f"⭐ [Stage1] New Best Recall@10: {self.best_recall_10:.4f}! Saving model...")
+                        self._save_checkpoint(epoch, filename=self.best_recall_ckpt)
+                    elif current_recall_10 == self.best_recall_10 and current_ndcg_10 > self.best_ndcg_10:
+                        self.best_ndcg_10 = current_ndcg_10
+                        print(f"⭐ [Stage1] New Best NDCG@10: {self.best_ndcg_10:.4f}! Saving model...")
+                        self._save_checkpoint(epoch, filename=self.best_recall_ckpt)
+
+                    for topk in [5, 10, 20, 40, 80]:
+                        write_log(os.path.join(self.output_dir, self.metric_path), topk, metrics)
+        if run_stage2:
+            self._enter_vq_stage()
+            use_vq = True
+
+            train_log = []
+            n_epochs = self.epochs if stage2_epochs is None else stage2_epochs
+
+            vq_warmup_epochs = 20
+            for epoch in range(0, n_epochs):
+                vq_only = (epoch < vq_warmup_epochs)
+                stage_tag = "VQ-warmup" if vq_only else "VQ"
+                print(f"[Stage2-{stage_tag}] Epoch {epoch} / {n_epochs}")
+                train_loss = self._train_epoch(dataset.train_loader, use_vq, vq_only=vq_only)
+
+                avg_losses = {k: (v.item() if torch.is_tensor(v) else float(v)) for k, v in train_loss.items()}
+                train_log.append({"epoch": epoch, **avg_losses})
+
+                if (epoch + 1) % self.val_epoch == 0:
+                    with open(os.path.join(self.output_dir, self.loss_path), "w") as f:
+                        json.dump(train_log, f, indent=2)
+
+                    metrics = {}
+                    metrics["val"] = self.test(dataset.val_loader, use_vq)
+                    metrics["test"] = self.test(dataset.test_loader, use_vq)
+
+                    current_recall_10 = metrics["test"]["recall"][10]
+                    current_ndcg_10 = metrics["test"]["ndcg"][10]
+
+                    if current_recall_10 > self.best_recall_10:
+                        self.best_recall_10 = current_recall_10
+                        self.best_ndcg_10 = current_ndcg_10
+                        print(f"⭐ [Stage2] New Best Recall@10: {self.best_recall_10:.4f}! Saving model...")
+                        self._save_checkpoint(epoch, filename=self.best_recall_ckpt)
+                    elif current_recall_10 == self.best_recall_10 and current_ndcg_10 > self.best_ndcg_10:
+                        self.best_ndcg_10 = current_ndcg_10
+                        print(f"⭐ [Stage2] New Best NDCG@10: {self.best_ndcg_10:.4f}! Saving model...")
+                        self._save_checkpoint(epoch, filename=self.best_recall_ckpt)
+
+                    for topk in [5, 10, 20, 40, 80]:
+                        write_log(os.path.join(self.output_dir, self.metric_path), topk, metrics)
+            # Load best Stage 2 checkpoint and export codebooks
+            self._load_checkpoint("best_recall_model_rq.pth")
+            self.save_codes()
+        return self.best_recall_10, self.best_ndcg_10
+
+    def test(self, dataloader, user_vq = False):
+        tmp_metrics = {}
+        for m in ["recall", "ndcg"]:
+            tmp_metrics[m] = {}
+            for topk in [5, 10, 20, 40, 80]:
+                tmp_metrics[m][topk] = [0, 0]
+
+        self.model.eval()
+        pbar = tqdm(dataloader, total=len(dataloader))
+        for index, b_i_input, seq_b_i_input, b_i_gt in pbar:
+            pred_i = self.model.evaluate(
+                None, (index.to(self.device), b_i_input.to(self.device), seq_b_i_input.to(self.device)), user_vq)
+            pred_i = pred_i - 1e8 * b_i_input.to(self.device)  # mask
+            tmp_metrics = get_metrics(
+                tmp_metrics, b_i_gt.to(self.device), pred_i, [5, 10, 20, 40, 80])
+        
+        metrics = {}
+        for m, topk_res in tmp_metrics.items():
+            metrics[m] = {}
+            for topk, res in topk_res.items():
+                metrics[m][topk] = res[0] / res[1]
+
+        return metrics
+
+def get_metrics(metrics, grd, pred, topks):
+    tmp = {"recall": {}, "ndcg": {}}
+    for topk in topks:
+        _, col_indice = torch.topk(pred, topk)
+        row_indice = torch.zeros_like(col_indice) + torch.arange(
+            pred.shape[0], device=pred.device, dtype=torch.long).view(-1, 1)
+        is_hit = grd[row_indice.view(-1), col_indice.view(-1)].view(-1, topk)
+
+        tmp["recall"][topk] = get_recall(pred, grd, is_hit, topk)
+        tmp["ndcg"][topk] = get_ndcg(pred, grd, is_hit, topk)
+
+    for m, topk_res in tmp.items():
+        for topk, res in topk_res.items():
+            for i, x in enumerate(res):
+                metrics[m][topk][i] += x
+
+    return metrics
+
+def get_recall(pred, grd, is_hit, topk):
+    epsilon = 1e-8
+    hit_cnt = is_hit.sum(dim=1)
+    num_pos = grd.sum(dim=1)
+
+    denorm = pred.shape[0] - (num_pos == 0).sum().item()
+    nomina = (hit_cnt/(num_pos+epsilon)).sum().item()
+
+    return [nomina, denorm]
+
+def get_ndcg(pred, grd, is_hit, topk):
+    def DCG(hit, topk, device):
+        hit = hit/torch.log2(torch.arange(2, topk+2,
+                             device=device, dtype=torch.float))
+        return hit.sum(-1)
+
+    def IDCG(num_pos, topk, device):
+        hit = torch.zeros(topk, dtype=torch.float).to(device)
+        hit[:num_pos] = 1
+        return DCG(hit, topk, device)
+
+    device = grd.device
+    IDCGs = torch.empty(1+topk, dtype=torch.float).to(device)
+    IDCGs[0] = 1 
+    for i in range(1, topk+1):
+        IDCGs[i] = IDCG(i, topk, device)
+
+    num_pos = grd.sum(dim=1).clamp(0, topk).to(torch.long)
+    dcg = DCG(is_hit, topk, device)
+
+    idcg = IDCGs[num_pos]
+    ndcg = dcg/idcg.to(device)
+
+    denorm = pred.shape[0] - (num_pos == 0).sum().item()
+    nomina = ndcg.sum().item()
+
+    return [nomina, denorm]
+
+def log_metrics(model, metrics, run, log_path, epoch, batch_anchor, best_metrics, best_perform, best_epoch):
+    for topk in [5,10,20,40,80]:
+        write_log(run, log_path, topk, batch_anchor, metrics)
+
+    log = open(log_path, "a")
+
+    topk_ = 20
+    print("top%d as the final evaluation standard" % (topk_))
+    is_better = False
+    if metrics["val"]["recall"][topk_] > best_metrics["val"]["recall"][topk_] and metrics["val"]["ndcg"][topk_] > best_metrics["val"]["ndcg"][topk_]:
+        is_better = True
+        best_epoch = epoch
+        curr_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for topk in [5,10,20,40,80]:
+            for key, res in best_metrics.items():
+                for metric in res:
+                    best_metrics[key][metric][topk] = metrics[key][metric][topk]
+
+            best_perform["test"][topk] = "%s, Best in epoch %d, TOP %d: REC_T=%.5f, NDCG_T=%.5f" % (
+                curr_time, best_epoch, topk, best_metrics["test"]["recall"][topk], best_metrics["test"]["ndcg"][topk])
+            best_perform["val"][topk] = "%s, Best in epoch %d, TOP %d: REC_V=%.5f, NDCG_V=%.5f" % (
+                curr_time, best_epoch, topk, best_metrics["val"]["recall"][topk], best_metrics["val"]["ndcg"][topk])
+            print(best_perform["val"][topk])
+            print(best_perform["test"][topk])
+            log.write(best_perform["val"][topk] + "\n")
+            log.write(best_perform["test"][topk] + "\n")
+
+    log.close()
+
+    return best_metrics, best_perform, best_epoch, is_better
+
+def write_log(log_path,topk, metrics):
+    curr_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    val_scores = metrics["val"]
+    test_scores = metrics["test"]
+
+    val_str = "%s, Top_%d, Val:  recall: %f, ndcg: %f" % (
+        curr_time, topk, val_scores["recall"][topk], val_scores["ndcg"][topk])
+    test_str = "%s, Top_%d, Test: recall: %f, ndcg: %f" % (
+        curr_time, topk, test_scores["recall"][topk], test_scores["ndcg"][topk])
+
+    log = open(log_path, "a")
+    log.write("%s\n" % (val_str))
+    log.write("%s\n" % (test_str))
+    log.close()
+
+    print(val_str)
+    print(test_str)
