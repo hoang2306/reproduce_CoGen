@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import datetime
 import time
+import math
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -89,7 +90,10 @@ def get_grouped_params(model, learning_rate, weight_decay):
     return optimizer_grouped_parameters
 
 
-def evaluate(model, test_dataloader, id_corpus, device, logger, dataset_config, tracker=None, epoch=0):
+def evaluate(model, test_dataloader, id_corpus, device, logger, dataset_config, tracker=None, epoch=0,
+             split="test"):
+    if split not in ("val", "test"):
+        raise ValueError(f"Unknown evaluation split: {split}")
     evaluation_started = time.perf_counter()
     model.eval()
     logger.info(f"Starting evaluation on {len(test_dataloader.dataset)} samples...")
@@ -134,22 +138,25 @@ def evaluate(model, test_dataloader, id_corpus, device, logger, dataset_config, 
 
     avg_recall, avg_precision = compute_metrics_from_res(res)
     
-    logger.info("====== Test Results ======")
+    logger.info(f"====== {split.capitalize()} Results ======")
     logger.info(f"Recall:    {avg_recall:.4f}")
     logger.info(f"Precision: {avg_precision:.4f}")
     
-    evaluation_metrics = {"test/item_recall": avg_recall, "test/item_precision": avg_precision,
-                          "test/samples": len(res)}
+    evaluation_metrics = {f"{split}/item_recall": avg_recall, f"{split}/item_precision": avg_precision,
+                          f"{split}/samples": len(res)}
     for topk in (1, 5):
         if any(groundtruth for groundtruth, _ in res):
             _, _, prec, recall, ndcg, mrr, jacc, count, _, _ = print_all_metrics_new(dataset_config.data_name, res, topk)
-            evaluation_metrics.update({f"test/{metric}@{topk}": float(value / count)
+            evaluation_metrics.update({f"{split}/{metric}@{topk}": float(value / count)
                                        for metric, value in (("precision", prec), ("recall", recall),
                                                              ("ndcg", ndcg), ("mrr", mrr),
                                                              ("mean_jaccard", jacc), ("diversity_score", -jacc))})
     evaluation_metrics["time/evaluation_seconds"] = time.perf_counter() - evaluation_started
     if tracker is not None:
-        tracker.log(evaluation_metrics, epoch=epoch, phase="initial_evaluation" if epoch == 0 else "evaluation")
+        phase = "final_test" if split == "test" else ("initial_validation" if epoch == 0 else "validation")
+        tracker.log(evaluation_metrics, epoch=epoch, phase=phase)
+        if split == "test":
+            tracker.summary({f"final/{key}": value for key, value in evaluation_metrics.items() if key.startswith("test/")})
     model.train() # 切回训练模式
     return avg_recall
 
@@ -168,6 +175,8 @@ def parse_args():
     parser.add_argument('--epochs', type=int, default=50, help='training epochs')
     parser.add_argument('--val_epoch', type=int, default=2, help='epochs between evaluations')
     parser.add_argument('--num_workers', type=int, default=10, help='data loader workers')
+    parser.add_argument('--validation_file', '--validation-file', default=None,
+                        help='separate user-bundle validation file; default: user_bundle_valid.txt or user_bundle_val.txt')
     parser.add_argument('--rq_dir', '--rq-dir', default=None,
                         help='folder containing exported codebooks.pt, bundle_pool.pt and item_ids.pt')
     parser.add_argument('--lr', type=float, default=5e-4, help='learning rate')
@@ -212,6 +221,8 @@ def main():
 
 
 def run_training(args, device, tracker):
+    if args.epochs < 1 or args.val_epoch < 1:
+        raise ValueError("epochs and val_epoch must be at least 1")
     if not os.path.exists(args.checkpoint_dir):
         os.makedirs(args.checkpoint_dir)
         
@@ -228,10 +239,14 @@ def run_training(args, device, tracker):
 
     logger.info("Loading datasets...")
     train_data = BundleBertDataset(data_name=args.name, phase="train", data_dir=args.dataset_dir)
-    test_data = BundleBertDataset(data_name=args.name, phase="test", data_dir=args.dataset_dir)
+    val_data = BundleBertDataset(data_name=args.name, phase="valid", data_dir=args.dataset_dir,
+                                validation_file=args.validation_file)
+    if len(train_data) == 0 or len(val_data) == 0:
+        raise ValueError("Generation requires non-empty train and validation splits")
     tracker.config({"dataset": {"users": train_data.user_num, "bundles": train_data.bundle_num,
                                 "items": train_data.item_num, "train_samples": len(train_data),
-                                "test_samples": len(test_data), "history_max_length": train_data.max_len,
+                                "val_samples": len(val_data), "validation_file": val_data.validation_file,
+                                "history_max_length": train_data.max_len,
                                 "target_max_length": train_data.max_len_target,
                                 "loader_workers": args.num_workers}})
     
@@ -242,8 +257,8 @@ def run_training(args, device, tracker):
         num_workers=args.num_workers
     )
     
-    test_dataloader = DataLoader(
-        test_data, 
+    val_dataloader = DataLoader(
+        val_data,
         batch_size=args.batch_size, 
         shuffle=False, 
         num_workers=args.num_workers
@@ -273,10 +288,12 @@ def run_training(args, device, tracker):
     tracker.optimizer_info(optimizer)
 
     logger.info("Start Training...")
-    best_recall = 0.0
+    best_val_recall = None
+    best_epoch = None
+    best_path = os.path.join(args.checkpoint_dir, "model_best.pt")
     val_interval = args.val_epoch
     total_epochs = args.epochs
-    evaluate(model, test_dataloader, id_corpus, device, logger, test_data, tracker, epoch=0)
+    evaluate(model, val_dataloader, id_corpus, device, logger, val_data, tracker, epoch=0, split="val")
 
     for epoch in range(total_epochs):
         epoch_started = time.perf_counter()
@@ -337,21 +354,37 @@ def run_training(args, device, tracker):
                      **{f"train/epoch/{key}": value / len(train_dataloader) for key, value in component_sums.items()}},
                     epoch=epoch + 1)
 
-        if (epoch + 1) % val_interval == 0:
+        if (epoch + 1) % val_interval == 0 or epoch + 1 == total_epochs:
             logger.info(f"Running evaluation at epoch {epoch+1}...")
-            curr_recall = evaluate(model, test_dataloader, id_corpus, device, logger, test_data, tracker, epoch=epoch + 1)
+            curr_recall = evaluate(model, val_dataloader, id_corpus, device, logger, val_data, tracker,
+                                   epoch=epoch + 1, split="val")
+            if not math.isfinite(curr_recall):
+                raise ValueError("Validation item recall must be finite")
             
-            if curr_recall > best_recall:
-                best_recall = curr_recall
-                best_path = os.path.join(args.checkpoint_dir, "model_best.pt")
-                torch.save(model.state_dict(), best_path)
+            if best_val_recall is None or curr_recall > best_val_recall:
+                best_val_recall = curr_recall
+                best_epoch = epoch + 1
+                torch.save({"model_state_dict": model.state_dict(), "epoch": best_epoch,
+                            "best_val_item_recall": best_val_recall,
+                            "selection_split": "val", "selection_metric": "val/item_recall"}, best_path)
                 tracker.record_files("best-model", [best_path], metadata={"epoch": epoch + 1,
-                                     "best_test_item_recall": best_recall})
+                                     "selection_split": "val", "best_val_item_recall": best_val_recall})
                 tracker.summary({"best/epoch": epoch + 1})
-                logger.info(f"New best model found! (Recall: {best_recall:.4f})")
-            tracker.summary({"best/test/item_recall": best_recall,
-                             "checkpoint/selection_metric": "test/item_recall"})
+                logger.info(f"New best validation model found! (Recall: {best_val_recall:.4f})")
+            tracker.summary({"best/val/item_recall": best_val_recall,
+                             "checkpoint/selection_metric": "val/item_recall"})
         tracker.log({"time/epoch_seconds": time.perf_counter() - epoch_started}, epoch=epoch + 1, phase="train")
+
+    # The test split is loaded/evaluated only after the validation decision is final.
+    checkpoint = torch.load(best_path, map_location=device)
+    if checkpoint.get("selection_split") != "val":
+        raise ValueError("Final evaluation requires a validation-selected generation checkpoint")
+    model.load_state_dict(checkpoint["model_state_dict"])
+    tracker.summary({"checkpoint/loaded_path": os.path.abspath(best_path), "checkpoint/loaded_epoch": best_epoch})
+    test_data = BundleBertDataset(data_name=args.name, phase="test", data_dir=args.dataset_dir)
+    test_dataloader = DataLoader(test_data, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+    tracker.config({"dataset/test_samples": len(test_data)})
+    evaluate(model, test_dataloader, id_corpus, device, logger, test_data, tracker, epoch=best_epoch, split="test")
     tracker.summary({"status": "finished", "epochs_completed": total_epochs})
 
 if __name__ == "__main__":

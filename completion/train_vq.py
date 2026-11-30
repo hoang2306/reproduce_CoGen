@@ -8,6 +8,7 @@ from tqdm import tqdm
 import torch.nn.functional as F
 import os
 import time
+import math
 from datetime import datetime
 from modules.utility import add_unique_index, TransformerEncoder
 from modules.vq import Quantize__share
@@ -33,8 +34,9 @@ class Trainer(object):
             self.model.parameters(), lr=self.lr, weight_decay=self.weight_decay
         )
         self.K = len(args.num_emb_list)
-        self.best_recall_10 = 0.0
-        self.best_ndcg_10  = 0.0
+        self.best_val_recall_10 = 0.0
+        self.best_val_ndcg_10 = 0.0
+        self.best_epoch = None
         self.start_epoch = 0
         self.best_recall_ckpt = "best_recall_model.pth"
         self.output_dir = getattr(self.args, "output_dir", self.args.name)
@@ -68,8 +70,9 @@ class Trainer(object):
         self._initialize_codebook()
         self.best_recall_ckpt = "best_recall_model_rq.pth"
         self.start_epoch = 0
-        self.best_recall_10 = 0.0
-        self.best_ndcg_10 = 0.0
+        self.best_val_recall_10 = 0.0
+        self.best_val_ndcg_10 = 0.0
+        self.best_epoch = None
         self._init_optimizer()
 
     def save_codes(self):
@@ -108,6 +111,11 @@ class Trainer(object):
         ckpt_path = os.path.join(self.output_dir, filename)
         if os.path.exists(ckpt_path):
             checkpoint = torch.load(ckpt_path, map_location=self.device)
+            if checkpoint.get("selection_split") != "val":
+                raise ValueError(
+                    f"Checkpoint {ckpt_path} was not marked as validation-selected. "
+                    "Retrain --stage base with this branch; older test-selected checkpoints cannot be reused."
+                )
             self.model.load_state_dict(checkpoint["model_state_dict"], strict=False)
             self.tracker.summary({"checkpoint/loaded_path": os.path.abspath(ckpt_path),
                                   "checkpoint/loaded_epoch": checkpoint["epoch"] + 1})
@@ -123,7 +131,11 @@ class Trainer(object):
             "epoch": epoch,
             "model_state_dict": self.model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
-            "best_recall_10": self.best_recall_10, # 记录当前的最佳Recall
+            "best_val_recall_10": self.best_val_recall_10,
+            "best_val_ndcg_10": self.best_val_ndcg_10,
+            "selection_split": "val",
+            "selection_metric": "val/recall@10 (tie: val/ndcg@10)",
+            "stage": self.tracker.stage,
         }
         # 如果没传文件名，则按 epoch 命名，否则按指定名称（如 best_recall_model.pth）保存
         save_name = f"{epoch}.pth" if filename is None else filename
@@ -131,8 +143,9 @@ class Trainer(object):
         torch.save(ckpt, save_path)
         self.tracker.summary({"best/epoch": epoch + 1})
         self.tracker.record_files(save_name, [save_path], metadata={"epoch": epoch + 1,
-                                  "best_test_recall@10": self.best_recall_10,
-                                  "best_test_ndcg@10": self.best_ndcg_10})
+                                  "selection_split": "val",
+                                  "best_val_recall@10": self.best_val_recall_10,
+                                  "best_val_ndcg@10": self.best_val_ndcg_10})
         print(f"💾 Checkpoint saved: {save_path}")
 
     def _train_epoch(self, data_loader, use_vq=False, vq_only=False, epoch=1):
@@ -204,11 +217,16 @@ class Trainer(object):
         self.model.vq_initialization()
 
     def train(self, dataset, run_stage1=True, run_stage2=False, stage1_epochs=None, stage2_epochs=None):
+        if self.val_epoch < 1:
+            raise ValueError("val_epoch must be at least 1")
         if run_stage1:
             self.tracker.set_stage("base", self.model)
             use_vq = False  
             train_log = []
             n_epochs = self.epochs if stage1_epochs is None else stage1_epochs
+            if n_epochs < 1:
+                raise ValueError("Base training requires at least one epoch")
+            self.best_val_recall_10, self.best_val_ndcg_10, self.best_epoch = 0.0, 0.0, None
             self.best_recall_ckpt = "best_recall_model.pth"
             self._init_optimizer()  # ensure optimizer matches current trainable params
 
@@ -222,32 +240,20 @@ class Trainer(object):
                 train_log.append({"epoch": epoch, **avg_losses})
                 self.tracker.log({f"train/epoch/{key}": value for key, value in avg_losses.items()}, epoch=epoch + 1)
 
-                if (epoch + 1) % self.val_epoch == 0:
+                if (epoch + 1) % self.val_epoch == 0 or epoch + 1 == n_epochs:
                     with open(os.path.join(self.output_dir, self.loss_path), "w") as f:
                         json.dump(train_log, f, indent=2)
 
                     metrics = {}
                     evaluation_started = time.perf_counter()
                     metrics["val"] = self.test(dataset.val_loader, use_vq)
-                    metrics["test"] = self.test(dataset.test_loader, use_vq)
-
-                    current_recall_10 = metrics["test"]["recall"][10]
-                    current_ndcg_10 = metrics["test"]["ndcg"][10]
-
-                    if current_recall_10 > self.best_recall_10:
-                        self.best_recall_10 = current_recall_10
-                        self.best_ndcg_10 = current_ndcg_10
-                        print(f"⭐ [Stage1] New Best Recall@10: {self.best_recall_10:.4f}! Saving model...")
-                        self._save_checkpoint(epoch, filename=self.best_recall_ckpt)
-                    elif current_recall_10 == self.best_recall_10 and current_ndcg_10 > self.best_ndcg_10:
-                        self.best_ndcg_10 = current_ndcg_10
-                        print(f"⭐ [Stage1] New Best NDCG@10: {self.best_ndcg_10:.4f}! Saving model...")
-                        self._save_checkpoint(epoch, filename=self.best_recall_ckpt)
+                    self._select_checkpoint(metrics["val"], epoch)
 
                     for topk in [5, 10, 20, 40, 80]:
                         write_log(os.path.join(self.output_dir, self.metric_path), topk, metrics)
                     self._log_evaluation(metrics, epoch + 1, evaluation_started)
                 self.tracker.log({"time/epoch_seconds": time.perf_counter() - epoch_started}, epoch=epoch + 1, phase="train")
+            self._report_final_test(dataset.test_loader, use_vq=False)
             self.tracker.summary({"status": "finished", "epochs_completed": n_epochs})
         if run_stage2:
             self.tracker.set_stage("rq", phase="codebook_init")
@@ -259,6 +265,8 @@ class Trainer(object):
 
             train_log = []
             n_epochs = self.epochs if stage2_epochs is None else stage2_epochs
+            if n_epochs < 1:
+                raise ValueError("RQ training requires at least one epoch")
 
             vq_warmup_epochs = self.args.vq_warmup_epochs
             for epoch in range(0, n_epochs):
@@ -274,27 +282,14 @@ class Trainer(object):
                 self.tracker.log({**{f"train/epoch/{key}": value for key, value in avg_losses.items()},
                                   "warmup": int(vq_only)}, epoch=epoch + 1)
 
-                if (epoch + 1) % self.val_epoch == 0:
+                if (epoch + 1) % self.val_epoch == 0 or epoch + 1 == n_epochs:
                     with open(os.path.join(self.output_dir, self.loss_path), "w") as f:
                         json.dump(train_log, f, indent=2)
 
                     metrics = {}
                     evaluation_started = time.perf_counter()
                     metrics["val"] = self.test(dataset.val_loader, use_vq)
-                    metrics["test"] = self.test(dataset.test_loader, use_vq)
-
-                    current_recall_10 = metrics["test"]["recall"][10]
-                    current_ndcg_10 = metrics["test"]["ndcg"][10]
-
-                    if current_recall_10 > self.best_recall_10:
-                        self.best_recall_10 = current_recall_10
-                        self.best_ndcg_10 = current_ndcg_10
-                        print(f"⭐ [Stage2] New Best Recall@10: {self.best_recall_10:.4f}! Saving model...")
-                        self._save_checkpoint(epoch, filename=self.best_recall_ckpt)
-                    elif current_recall_10 == self.best_recall_10 and current_ndcg_10 > self.best_ndcg_10:
-                        self.best_ndcg_10 = current_ndcg_10
-                        print(f"⭐ [Stage2] New Best NDCG@10: {self.best_ndcg_10:.4f}! Saving model...")
-                        self._save_checkpoint(epoch, filename=self.best_recall_ckpt)
+                    self._select_checkpoint(metrics["val"], epoch)
 
                     for topk in [5, 10, 20, 40, 80]:
                         write_log(os.path.join(self.output_dir, self.metric_path), topk, metrics)
@@ -305,11 +300,36 @@ class Trainer(object):
                         self.tracker.log({"val/code_collision_rate": collision_rate,
                                           "time/code_collision_seconds": time.perf_counter() - collision_started}, epoch=epoch + 1)
                 self.tracker.log({"time/epoch_seconds": time.perf_counter() - epoch_started}, epoch=epoch + 1)
-            # Load best Stage 2 checkpoint and export codebooks
-            self._load_checkpoint("best_recall_model_rq.pth")
+            # Both final test and code export use the validation-selected weights.
+            self._report_final_test(dataset.test_loader, use_vq=True)
             self.save_codes()
             self.tracker.summary({"status": "finished", "epochs_completed": n_epochs})
-        return self.best_recall_10, self.best_ndcg_10
+        return self.best_val_recall_10, self.best_val_ndcg_10
+
+    def _select_checkpoint(self, validation_metrics, epoch):
+        recall = float(validation_metrics["recall"][10])
+        ndcg = float(validation_metrics["ndcg"][10])
+        if not (math.isfinite(recall) and math.isfinite(ndcg)):
+            raise ValueError("Validation Recall@10 and NDCG@10 must be finite")
+        if self.best_epoch is None or (recall, ndcg) > (self.best_val_recall_10, self.best_val_ndcg_10):
+            self.best_val_recall_10, self.best_val_ndcg_10 = recall, ndcg
+            self.best_epoch = epoch + 1
+            print(f"[{self.tracker.stage}] New best validation Recall@10={recall:.4f}, NDCG@10={ndcg:.4f}")
+            self._save_checkpoint(epoch, filename=self.best_recall_ckpt)
+
+    def _report_final_test(self, test_loader, use_vq):
+        if self.best_epoch is None:
+            raise RuntimeError("No validation-selected checkpoint was saved in this stage")
+        self._load_checkpoint(self.best_recall_ckpt, required=True)
+        started = time.perf_counter()
+        metrics = self.test(test_loader, use_vq)
+        values = {f"test/{metric}@{topk}": float(value)
+                  for metric, topks in metrics.items() for topk, value in topks.items()}
+        self.tracker.log({**values, "time/final_test_seconds": time.perf_counter() - started},
+                         epoch=self.best_epoch, phase="final_test")
+        self.tracker.summary({f"final/{key}": value for key, value in values.items()})
+        for topk in [5, 10, 20, 40, 80]:
+            write_log(os.path.join(self.output_dir, self.metric_path), topk, {"test": metrics})
 
     def _log_evaluation(self, metrics, epoch, started_at):
         values = {f"{split}/{metric}@{topk}": float(value)
@@ -317,9 +337,9 @@ class Trainer(object):
                   for topk, value in topks.items()}
         values["time/evaluation_seconds"] = time.perf_counter() - started_at
         self.tracker.log(values, epoch=epoch)
-        self.tracker.summary({"best/test/recall@10": self.best_recall_10,
-                              "best/test/ndcg@10": self.best_ndcg_10,
-                              "checkpoint/selection_metric": "test/recall@10 (tie: test/ndcg@10)"})
+        self.tracker.summary({"best/val/recall@10": self.best_val_recall_10,
+                              "best/val/ndcg@10": self.best_val_ndcg_10,
+                              "checkpoint/selection_metric": "val/recall@10 (tie: val/ndcg@10)"})
 
     def test(self, dataloader, user_vq = False):
         tmp_metrics = {}
@@ -434,18 +454,9 @@ def log_metrics(model, metrics, run, log_path, epoch, batch_anchor, best_metrics
 
 def write_log(log_path,topk, metrics):
     curr_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    val_scores = metrics["val"]
-    test_scores = metrics["test"]
-
-    val_str = "%s, Top_%d, Val:  recall: %f, ndcg: %f" % (
-        curr_time, topk, val_scores["recall"][topk], val_scores["ndcg"][topk])
-    test_str = "%s, Top_%d, Test: recall: %f, ndcg: %f" % (
-        curr_time, topk, test_scores["recall"][topk], test_scores["ndcg"][topk])
-
-    log = open(log_path, "a")
-    log.write("%s\n" % (val_str))
-    log.write("%s\n" % (test_str))
-    log.close()
-
-    print(val_str)
-    print(test_str)
+    with open(log_path, "a") as log:
+        for split, scores in metrics.items():
+            line = "%s, Top_%d, %s: recall: %f, ndcg: %f" % (
+                curr_time, topk, split.capitalize(), scores["recall"][topk], scores["ndcg"][topk])
+            log.write(line + "\n")
+            print(line)

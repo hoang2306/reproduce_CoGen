@@ -6,8 +6,24 @@ import random
 import numpy as np
 import json
 
+
+def validate_validation_split(train_interactions, validation_interactions):
+    if not any(validation_interactions.values()):
+        raise ValueError("Generation validation is empty; supply a non-empty, separate validation split")
+    overlap = sum(len(set(bundles) & set(train_interactions.get(user, [])))
+                  for user, bundles in validation_interactions.items())
+    if overlap:
+        raise ValueError(
+            f"Generation train/validation overlap: {overlap} user-bundle pairs. "
+            "Provide disjoint preprocessed splits; validation targets must not be training targets."
+        )
+
+
 class BundleBertDataset(Dataset):
-    def __init__(self, data_name, max_len=50, mask_prob=0.15, phase='train', data_dir=None):
+    def __init__(self, data_name, max_len=50, mask_prob=0.15, phase='train', data_dir=None,
+                 validation_file=None):
+        if phase not in ("train", "valid", "test"):
+            raise ValueError(f"Unsupported dataset phase: {phase}")
         self.data_name = data_name
         self.max_len = 100
         self.max_len_target = 10 
@@ -20,9 +36,35 @@ class BundleBertDataset(Dataset):
         self.item_pad_token = self.item_num
         self.bundle_item_dict = self._load_bundle_items()
         self.train_dict = self._load_interactions('user_bundle_train.txt')
-        self.test_dict = self._load_interactions('user_bundle_test.txt')
-        
-        self.users = [i for i in range(self.user_num)]
+        self.test_dict = {}
+        self.target_dict = {}
+        self.validation_file = None
+        if phase == "valid":
+            if validation_file is not None:
+                filename = os.path.expanduser(validation_file)
+            else:
+                filename = next((name for name in ("user_bundle_valid.txt", "user_bundle_val.txt")
+                                 if os.path.isfile(os.path.join(self.data_dir, name))), None)
+            if filename is None:
+                raise FileNotFoundError(
+                    "Generation requires user_bundle_valid.txt (or user_bundle_val.txt). "
+                    "Supply a separate validation file with --validation_file PATH. "
+                    "Test data is never used to select a checkpoint."
+                )
+            self.validation_file = os.path.abspath(os.path.join(self.data_dir, filename))
+            test_file = os.path.join(self.data_dir, "user_bundle_test.txt")
+            if (os.path.realpath(self.validation_file) == os.path.realpath(test_file) or
+                    (os.path.isfile(self.validation_file) and os.path.isfile(test_file) and
+                     os.path.samefile(self.validation_file, test_file))):
+                raise ValueError("--validation_file must not point to the test interactions file")
+            self.target_dict = self._load_interactions(filename)
+            validate_validation_split(self.train_dict, self.target_dict)
+        elif phase == "test":
+            self.test_dict = self._load_interactions('user_bundle_test.txt')
+            self.target_dict = self.test_dict
+
+        self.users = (list(range(self.user_num)) if phase == "train" else
+                      sorted(user for user, targets in self.target_dict.items() if targets))
 
         self.train_samples = []
         if self.phase == 'train':
@@ -64,17 +106,21 @@ class BundleBertDataset(Dataset):
         return bi_dict
 
     def _load_interactions(self, filename):
-        # ... (保持原样) ...
         path = os.path.join(self.data_dir, filename)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Missing {self.phase} interactions: {path}")
         u_b_dict = defaultdict(list)
-        if os.path.exists(path):
-            with open(path, 'r') as f:
-                for line in f:
-                    try:
-                        u_id, b_id = map(int, line.strip().split())
-                        u_b_dict[u_id].append(b_id)
-                    except ValueError:
-                        continue
+        with open(path, 'r') as f:
+            for line_number, line in enumerate(f, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    u_id, b_id = map(int, line.strip().split())
+                except ValueError as exc:
+                    raise ValueError(f"Invalid interaction at {path}:{line_number}; expected 'user_id bundle_id'") from exc
+                if not (0 <= u_id < self.user_num and 0 <= b_id < self.bundle_num):
+                    raise ValueError(f"Out-of-range user/bundle ID at {path}:{line_number}")
+                u_b_dict[u_id].append(b_id)
         return u_b_dict
 
     def __len__(self):
@@ -111,11 +157,11 @@ class BundleBertDataset(Dataset):
             input_i_ids = process_bundle_items(input_b_ids)
             target_i_ids = process_bundle_items(target_b_ids)
 
-        elif self.phase == 'test':
+        elif self.phase in ('valid', 'test'):
             user_id = self.users[index]
             history_seq = self.train_dict.get(user_id, [])[:]
             
-            target_b_ids = self.test_dict.get(user_id, [])
+            target_b_ids = self.target_dict.get(user_id, [])
             input_b_ids = history_seq
             
             if len(input_b_ids) > self.max_len:

@@ -60,7 +60,9 @@ The dataset must contain **preprocessed CoGen data**, not arbitrary raw data:
   `bi_test_input.txt`, `bi_test_gt.txt`.
 - Generation: `count.json`, `bi_full.txt`, `user_bundle_train.txt`,
   `user_bundle_test.txt`, `user_cf_feature.pt`, plus the RQ artifacts exported
-  by completion (or already included in the dataset).
+  by completion (or already included in the dataset). A separate validation file
+  `user_bundle_valid.txt` (or `user_bundle_val.txt`) is also required for training;
+  use `--validation_file /path/to/validation.txt` if stored separately.
 
 For dataset links or read-only inputs, completion saves checkpoints and RQ
 artifacts under `/kaggle/working/<name>/pt/` by default for the `ifashion` and
@@ -107,9 +109,9 @@ never resets when base switches to RQ. RQ phases distinguish `codebook_init`,
 | Runtime and data | Python/platform/PyTorch/CUDA versions, actual device, users/bundles/items, train/validation/test sizes where available, feature shapes, actual loader workers; generation history/target lengths and input RQ paths |
 | Model | Total, trainable and frozen parameter counts for each stage; parameter and gradient histograms every 100 steps by default |
 | Completion batch and epoch losses | `total_loss`, `optimization_loss`, `b_loss`, `cl_b_loss`, `vq_loss`; warmup optimizes `vq_loss` even when `total_loss` differs |
-| Completion evaluation | Validation **and** test Recall/NDCG at 5, 10, 20, 40, 80; RQ code collision rate at evaluation intervals |
+| Completion evaluation | Periodic validation Recall/NDCG at 5, 10, 20, 40, 80; one final test evaluation per stage after restoring the best validation checkpoint; RQ code collision rate at evaluation intervals |
 | Generation batch and epoch losses | `total_loss`, `cross_entropy`, diagnostic `feature_mse` |
-| Generation evaluation | Initial evaluation at epoch 0 and periodic test item precision/recall; bundle Precision/Recall/NDCG/MRR, mean Jaccard and the existing diversity score at 1 and 5, averaged over valid users (fractions, not percentages) |
+| Generation evaluation | Initial and periodic validation, then one final test evaluation after restoring the best validation checkpoint; item precision/recall and bundle Precision/Recall/NDCG/MRR, mean Jaccard and the existing diversity score at 1 and 5, averaged over valid users (fractions, not percentages) |
 | Optimization and performance | Per-group learning rate, weight decay, epsilon, Adam betas; gradient/parameter L2 norms before the update; batch duration, batch sample count and samples/sec; epoch/evaluation duration and RQ initialization/collision-check duration |
 | GPU and system | Allocated/reserved/peak allocated CUDA memory on logged batches; W&B's standard CPU/RAM/GPU monitoring when supported by the environment |
 | Best results and files | Best metric values, best epoch, checkpoint selection metric, loaded checkpoint path/epoch; saved checkpoint and RQ file paths/sizes, exported tensor shapes |
@@ -119,8 +121,27 @@ Generation currently optimizes **cross-entropy only**: the original standalone
 `+ 5.0 * ...` line did not contribute feature MSE to the returned loss. This
 logging change preserves that objective and records feature MSE as a diagnostic,
 with `generation/feature_mse_optimization_weight=0.0` in config.
-The checkpoint selection rules are also preserved: completion uses test
-Recall@10 with test NDCG@10 as a tiebreaker; generation uses test item recall.
+Checkpoint selection uses **validation only**: completion uses validation
+Recall@10 with validation NDCG@10 as a tiebreaker; generation uses validation
+item recall. W&B records these as `best/val/...` and `checkpoint/selection_metric`.
+Test results are logged only for the restored selected model, with phase
+`final_test` and summary keys `final/test/...`. They never affect saving.
+
+The first finite validation result is saved even if its score is zero, and the
+last epoch always includes validation even outside the `--val_epoch` interval.
+RQ codes are exported from the restored best validation checkpoint.
+New checkpoints include `selection_split=val`; RQ refuses older completion
+checkpoints without that marker, so retrain the base stage with this branch.
+Generation's `model_best.pt` now stores a checkpoint dictionary; load its weights
+using `model.load_state_dict(torch.load(path)["model_state_dict"])`.
+
+Generation does not create an implicit validation split or fall back to test.
+Validation files use the same `user_id bundle_id` format as train/test. Relative
+`--validation_file` paths are resolved under the dataset folder; absolute paths
+allow a separately attached Kaggle file. Train and validation user-bundle pairs
+must be disjoint. Empty, malformed, overlapping validation data, and using the
+test file as validation, raise errors before training. Validation/test histories
+use only training interactions; only users with targets are evaluated.
 
 Scalar losses/optimizer statistics are logged every step by default. Reduce
 overhead using `--wandb_log_every 10`; turn off histograms with

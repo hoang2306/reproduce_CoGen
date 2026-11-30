@@ -172,9 +172,11 @@ class DatasetSourceTests(unittest.TestCase):
         with patch.dict(sys.modules, {"torch": torch_stub, "torch.utils.data": SimpleNamespace(Dataset=object)}):
             spec.loader.exec_module(module)
             dataset = module.BundleBertDataset("ifashion", data_dir=str(folder))
+            test_dataset = module.BundleBertDataset("ifashion", phase="test", data_dir=str(folder))
         self.assertEqual(dataset.bundle_item_dict[0], [0, 1, 2, 3])
         self.assertEqual(dataset.train_dict[0], [0])
-        self.assertEqual(dataset.test_dict[0], [0])
+        self.assertEqual(dataset.test_dict, {})
+        self.assertEqual(test_dataset.test_dict[0], [0])
         self.assertEqual(len(dataset), 1)
 
     def test_completion_loader_and_features_use_resolved_folder(self):

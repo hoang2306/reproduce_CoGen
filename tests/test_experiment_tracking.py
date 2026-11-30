@@ -5,6 +5,7 @@ import ast
 import contextlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -284,12 +285,12 @@ class TrackingTests(unittest.TestCase):
         dataset = SimpleNamespace(item_pad_token=4, bundle_pad_token=1, data_name="poly")
         with self.tracker() as tracker:
             tracker.set_stage("generation")
-            for epoch in (0, 2):
+            for epoch, split in ((0, "val"), (2, "val"), (1, "test")):
                 value = namespace["evaluate"](GenerationModel(), FakeLoader([batch]), Array(np.zeros((4, 16))),
-                                              "cpu", SimpleNamespace(info=lambda *a: None), dataset, tracker, epoch)
+                                              "cpu", SimpleNamespace(info=lambda *a: None), dataset, tracker, epoch, split=split)
                 self.assertEqual(value, 0.8)
-        rows = [row for row in self.run.history if "generation/test/item_recall" in row]
-        self.assertEqual([row["phase"] for row in rows], ["initial_evaluation", "evaluation"])
+        rows = [row for row in self.run.history if "generation/test/item_recall" in row or "generation/val/item_recall" in row]
+        self.assertEqual([row["phase"] for row in rows], ["initial_validation", "validation", "final_test"])
         self.assertEqual(rows[-1]["generation/test/precision@1"], 0.6)
         self.assertEqual(rows[-1]["generation/test/ndcg@5"], 0.9)
         self.assertEqual(rows[-1]["generation/test/mean_jaccard@5"], 0.2)
@@ -328,9 +329,9 @@ class TrackingTests(unittest.TestCase):
         module = ast.parse(filename.read_text(encoding="utf-8"))
         cls = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "Trainer")
         methods = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in
-                   ("_train_epoch", "train", "_log_evaluation")]
+                   ("_train_epoch", "train", "_log_evaluation", "_select_checkpoint", "_report_final_test")]
         loop_class = ast.ClassDef(name="TrainingLoop", bases=[], keywords=[], body=methods, decorator_list=[])
-        namespace = {"time": time, "os": os, "json": json,
+        namespace = {"time": time, "os": os, "json": json, "math": math,
                      "torch": SimpleNamespace(is_tensor=lambda _: False), "write_log": lambda *a: None}
 
         class Progress:
@@ -351,9 +352,12 @@ class TrackingTests(unittest.TestCase):
                                             zero_grad=lambda: None, step=lambda: None)
         trainer.epochs, trainer.val_epoch = 2, 1
         trainer.args = SimpleNamespace(vq_warmup_epochs=1)
-        trainer.best_recall_10, trainer.best_ndcg_10 = 0, 0
+        trainer.best_val_recall_10, trainer.best_val_ndcg_10, trainer.best_epoch = 0, 0, None
         trainer._init_optimizer = lambda: None
-        trainer._enter_vq_stage = lambda: None
+        def enter_rq():
+            trainer.best_val_recall_10, trainer.best_val_ndcg_10, trainer.best_epoch = 0, 0, None
+            trainer.best_recall_ckpt = "best_recall_model_rq.pth"
+        trainer._enter_vq_stage = enter_rq
         trainer._save_checkpoint = Mock()
         trainer._load_checkpoint = Mock()
         trainer.save_codes = Mock()
