@@ -4,6 +4,7 @@ import logging
 import torch
 import time
 import os
+import sys
 import random
 import numpy as np
 from torch.utils.data import DataLoader
@@ -14,6 +15,9 @@ from modules.dmbr import DMBR
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_CONFIG = os.path.join(PROJECT_ROOT, "config.yaml")
 DEFAULT_DATA_PATH = os.path.abspath(os.path.join(PROJECT_ROOT, "..", "data"))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+from dataset_source import add_dataset_arguments, resolve_dataset_args, needs_writable_output, writable_rq_dir
 
 def set_seed(seed: int):
     random.seed(seed)
@@ -29,7 +33,7 @@ def parse_args():
     parser.add_argument('--config', type=str, default=DEFAULT_CONFIG,
                         help='path to yaml config file (grouped by dataset)')
     parser.add_argument("--device", type=str, default="cuda:0", help="gpu or cpu")
-    parser.add_argument('--data_path', type=str, default=DEFAULT_DATA_PATH, help='data path')
+    add_dataset_arguments(parser, DEFAULT_DATA_PATH)
     parser.add_argument('--resume', type=bool, default=True, help='resume from checkpoint')
     parser.add_argument('--num_emb_list', type=int, nargs='+', default=[4096, 4096, 4096, 4096], help='number of embeddings for each embedding space')
     parser.add_argument('--rq_depth', type=int, default=3, help='number of residual quantization layers')
@@ -95,15 +99,18 @@ def parse_args():
             print(f"[WARNING] Profile '{profile}' not found in config file. Using default arguments.")
     # 3) final parse: CLI overrides yaml
     args = parser.parse_args()
+    resolve_dataset_args(args, parser, "completion")
 
     if args.output_dir is None:
         item_ids_file = getattr(args, "item_ids_file", None)
-        if item_ids_file:
+        if needs_writable_output(args):
+            args.output_dir = writable_rq_dir(args)
+        elif item_ids_file:
             output_subdir = os.path.dirname(item_ids_file)
             if output_subdir:
-                args.output_dir = os.path.join(args.data_path, args.name, output_subdir)
+                args.output_dir = os.path.join(args.dataset_dir, output_subdir)
             else:
-                args.output_dir = os.path.join(args.data_path, args.name)
+                args.output_dir = args.dataset_dir
         else:
             args.output_dir = args.name
 
@@ -117,7 +124,7 @@ if __name__ == '__main__':
 
     set_seed(40)
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    features = get_features(args.data_path, args.name, device)
+    features = get_features(args.data_path, args.name, device, dataset_dir=args.dataset_dir)
     bundle_dataset = BundleDataset(
         args, args.name, device=device
     )

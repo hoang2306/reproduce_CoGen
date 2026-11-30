@@ -17,6 +17,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 DEFAULT_CONFIG = os.path.join(PROJECT_ROOT, "config.yaml")
 DEFAULT_DATA_PATH = os.path.abspath(os.path.join(PROJECT_ROOT, "..", "data"))
+from dataset_source import add_dataset_arguments, resolve_dataset_args, artifact_path
 
 # 自定义模块导入 (假设这些文件在当前或父目录下可用)
 from dataset_gene import BundleBertDataset
@@ -149,7 +150,9 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=2026, help="Random seed")
     parser.add_argument("--checkpoint_dir", type=str, default="./checkpoints", help="Directory to save models")
     parser.add_argument("--note", type=str, default="", help="Custom note to write into the log file (e.g. experiment description)")
-    parser.add_argument('--data_path', type=str, default=DEFAULT_DATA_PATH, help='data path')
+    add_dataset_arguments(parser, DEFAULT_DATA_PATH)
+    parser.add_argument('--rq_dir', '--rq-dir', default=None,
+                        help='folder containing exported codebooks.pt, bundle_pool.pt and item_ids.pt')
     parser.add_argument('--lr', type=float, default=5e-4, help='learning rate')
     parser.add_argument('--weight_decay', type=float, default=1e-5, help='weight decay')
     parser.add_argument('--batch_size', type=int, default=128, help='training batch size')
@@ -171,6 +174,7 @@ def parse_args():
             print(f"[WARNING] Profile '{profile}' not found in config file. Using default arguments.")
     # 3) final parse: CLI overrides yaml
     args = parser.parse_args()
+    resolve_dataset_args(args, parser, "generation")
 
     return args
 
@@ -196,8 +200,8 @@ def main():
     set_seed(args.seed)
 
     logger.info("Loading datasets...")
-    train_data = BundleBertDataset(data_name=args.name, phase="train")
-    test_data = BundleBertDataset(data_name=args.name, phase="test")
+    train_data = BundleBertDataset(data_name=args.name, phase="train", data_dir=args.dataset_dir)
+    test_data = BundleBertDataset(data_name=args.name, phase="test", data_dir=args.dataset_dir)
     
     train_dataloader = DataLoader(
         train_data, 
@@ -213,14 +217,14 @@ def main():
         num_workers=10
     )
 
-    id_corpus_path = os.path.join(args.data_path, args.name, args.item_ids_file)
+    id_corpus_path = artifact_path(args, args.item_ids_file)
     if not os.path.exists(id_corpus_path):
         logger.error(f"ID Corpus not found at {id_corpus_path}")
         return
 
     id_corpus = torch.load(id_corpus_path).to(device)
     logger.info("Initializing model...")
-    model = PBS_Gen(args, device).to(device)
+    model = PBS_Gen(args, train_data.item_num, device).to(device)
 
     matcher = SetHungarianMatcher()
     criterion = SetCriterion(matcher)

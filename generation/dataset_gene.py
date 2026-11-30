@@ -7,12 +7,14 @@ import numpy as np
 import json
 
 class BundleBertDataset(Dataset):
-    def __init__(self, data_name, max_len=50, mask_prob=0.15, phase='train'):
+    def __init__(self, data_name, max_len=50, mask_prob=0.15, phase='train', data_dir=None):
         self.data_name = data_name
         self.max_len = 100
         self.max_len_target = 10 
         self.phase = phase
-        self.data_dir = "../data"
+        self.data_dir = data_dir if data_dir is not None else os.path.join(
+            os.path.dirname(__file__), "..", "..", "data", data_name
+        )
         self.user_num, self.bundle_num, self.item_num = self.get_data_size()
         self.bundle_pad_token = self.bundle_num
         self.item_pad_token = self.item_num
@@ -30,7 +32,7 @@ class BundleBertDataset(Dataset):
         name = self.data_name
         if "_" in name:
             name = name.split("_")[0]
-        with open(os.path.join(self.data_dir, self.data_name ,'count.json'), 'r') as f:
+        with open(os.path.join(self.data_dir, 'count.json'), 'r') as f:
             self.stat = json.loads(f.read())
         return self.stat["#U"], self.stat["#B"], self.stat["#I"]
 

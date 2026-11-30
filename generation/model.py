@@ -4,6 +4,7 @@ import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
 import os
 from utility import TransformerEncoder
+from dataset_source import artifact_path
 
 
 class HierarchicalPredictionHead(nn.Module):
@@ -30,13 +31,13 @@ class PBS_Gen(nn.Module):
     def __init__(self, args, num_items, device):
         super(PBS_Gen, self).__init__()
         self.device = device
-        self.codebook_size = args['codebook_size'] 
-        self.d_model = args['e_dim']
+        self.d_model = args.e_dim
         self.num_slots = 4
-        codebook_file = os.path.join(args.name, args["codebook_file"])
+        codebook_file = artifact_path(args, args.codebook_file)
         code_emb = torch.load(codebook_file)
+        self.codebook_size = code_emb.shape[1]
         self.register_buffer('code_emb', code_emb)
-        user_interest = torch.load(os.path.join(args.name, "user_cf_feature.pt"))
+        user_interest = torch.load(os.path.join(args.dataset_dir, "user_cf_feature.pt"))
         self.register_buffer('user_emb', user_interest)
         self.num_channels = 4
 
@@ -47,7 +48,7 @@ class PBS_Gen(nn.Module):
             for _ in range(self.num_channels)
         ])
         self.channel_aggregators.load_state_dict(
-            torch.load(os.path.join(args.name, args.aggerator_file))
+            torch.load(artifact_path(args, args.aggerator_file))
         )
         self.user_proj = nn.Identity()
         encoder_layer = nn.TransformerEncoderLayer(

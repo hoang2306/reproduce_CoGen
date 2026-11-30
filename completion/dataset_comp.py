@@ -23,7 +23,9 @@ def list2pairs(file):
                 pairs.append([b_id, i_id])
     return np.array(pairs)
 
-def get_features(path, name, device, is_openai_embedding=False):
+def get_features(path, name, device, is_openai_embedding=False, dataset_dir=None):
+    if dataset_dir is not None:
+        path, name = dataset_dir, ""
     try:
         content_feature = torch.load(os.path.join(
             path, name, 'content_feature.pt'), map_location=device)
@@ -166,8 +168,8 @@ class BundleTestDataset(Dataset):
 
 class BundleDataset(Dataset):
     def __init__(self, args, name:str, device: torch.device):
-        self.path = args.data_path
-        self.name = name
+        dataset_dir = getattr(args, "dataset_dir", os.path.join(args.data_path, name))
+        self.path, self.name = os.path.split(os.path.abspath(dataset_dir))
         self.num_users, self.num_bundles, self.num_items = self.get_data_size()
         self.device = device
         b_i_pairs_train, b_i_graph_train = self.get_bi("train")
