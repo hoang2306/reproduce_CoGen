@@ -199,6 +199,18 @@ channels, all using a shared codebook of size 4096 at each residual layer.
 have to equal the number of feature channels. Unequal channel codebook sizes
 are rejected because this model shares one RQ stack across channels.
 
+RQ distance searches (K-means initialization, training and item-code export)
+use blocks of `--rq_chunk_size 1024` vectors by default. They do not build
+the `[vectors, centroids, embedding_dim]` broadcast tensor. With 4096 centroids
+and float32, each distance block is about 16 MiB instead of the approximately
+11.72 GiB broadcast needed for 12,000 vectors and 64 dimensions. Other model
+and training tensors still use additional memory.
+
+For less free VRAM on Kaggle, add `--rq_chunk_size 256` to the same RQ command
+(about 4 MiB per distance block). This keeps the codebook size, RQ depth and
+training batch size unchanged. Checkpoint tensor shapes are unchanged, so
+existing base checkpoints can be reused. W&B records the chunk size in config.
+
 Train generation:
 
 ```bash

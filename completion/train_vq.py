@@ -47,7 +47,10 @@ class Trainer(object):
                               checkpoint_path=getattr(self.args, "base_checkpoint", None))
 
         # Reinitialize RQ and bundle pool for Stage 2.
-        self.model.quantize = Quantize__share(self.args.num_emb_list, self.args.rq_depth, self.args.e_dim).to(self.device)
+        self.model.quantize = Quantize__share(
+            self.args.num_emb_list, self.args.rq_depth, self.args.e_dim,
+            distance_chunk_size=getattr(self.args, "rq_chunk_size", 1024),
+        ).to(self.device)
         self.model.bundle_pool = nn.ModuleList([
             TransformerEncoder(conf={
                 "n_layer": 1,

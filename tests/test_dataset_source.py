@@ -154,13 +154,20 @@ class DatasetSourceTests(unittest.TestCase):
         folder = self.dataset("ifashion")
         default = self.parse_training_args("completion", ["--data_path", str(folder), "--stage", "rq"])
         self.assertIsNone(default.base_checkpoint)
+        self.assertEqual(default.rq_chunk_size, 1024)
         checkpoint = str(self.root / "input-models" / "custom-base.pth")
         output = str(self.root / "rq-output")
         args = self.parse_training_args("completion", [
             "--data_path", str(folder), "--stage", "rq", "--base_checkpoint", checkpoint, "--output_dir", output,
+            "--rq-chunk-size", "256",
         ])
         self.assertEqual(args.base_checkpoint, checkpoint)
         self.assertEqual(args.output_dir, output)
+        self.assertEqual(args.rq_chunk_size, 256)
+
+    def test_rq_distance_chunk_size_must_be_positive(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.parse_training_args("completion", ["--rq_chunk_size", "0"])
 
     def test_base_checkpoint_cli_overrides_yaml_and_supports_legacy_rq(self):
         folder = self.dataset("ifashion")

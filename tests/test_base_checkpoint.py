@@ -36,7 +36,7 @@ class BaseCheckpointTests(unittest.TestCase):
         component = SimpleNamespace(named_parameters=lambda: [])
         component.to = lambda device: component
         namespace = {"os": os, "torch": self.torch,
-                     "Quantize__share": lambda *args: component,
+                     "Quantize__share": lambda *args, **kwargs: component,
                      "nn": SimpleNamespace(ModuleList=lambda modules: component),
                      "TransformerEncoder": lambda **kwargs: component}
         exec(compile(ast.Module(body=[cls], type_ignores=[]), "<trainer-source>", "exec"), namespace)

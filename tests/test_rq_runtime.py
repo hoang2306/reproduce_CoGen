@@ -68,7 +68,7 @@ class SharedRQRuntimeTests(unittest.TestCase):
                                    cl_alpha=0.0, cl_temp=0.1, bundle_augment="IR", residual=False,
                                    num_token=4, lr=1e-3, epochs=1, batch_size=2, num_workers=0,
                                    weight_decay=1e-5, val_epoch=2, output_dir=str(Path(folder) / "rq"), name="fixture",
-                                   base_checkpoint=str(Path(folder) / "base.pth"))
+                                   base_checkpoint=str(Path(folder) / "base.pth"), rq_chunk_size=3)
             features = (torch.randn(12, 8, device=device), torch.randn(12, 10, device=device),
                         torch.randn(12, 64, device=device))
             base = DMBR(args, device, features=features).to(device)
@@ -76,6 +76,8 @@ class SharedRQRuntimeTests(unittest.TestCase):
             model = DMBR(args, device, features=features).to(device)
             trainer = Trainer(args, model, device)
             trainer._enter_vq_stage()
+            self.assertEqual(model.quantize.distance_chunk_size, 3)
+            self.assertTrue(all(layer.distance_chunk_size == 3 for layer in model.quantize.rqs.vq_layers))
 
             self.assertTrue(all(not parameter.requires_grad for parameter in model.encoder.parameters()))
             self.assertTrue(all(not parameter.requires_grad for parameter in model.decoder.parameters()))

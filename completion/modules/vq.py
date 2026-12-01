@@ -4,15 +4,17 @@ import torch.nn.functional as F
 from typing import Optional
 from numbers import Integral
 from .utility import L2NormalizationLayer
-from .kmeans import kmeans_init_
+from .kmeans import kmeans_init_, nearest_centroid_indices, validate_chunk_size
 
 class VectorQuantizer(nn.Module):
 
-    def __init__(self, num_embeddings: int, embedding_dim: int, commitment_cost: float = 0.25):
+    def __init__(self, num_embeddings: int, embedding_dim: int, commitment_cost: float = 0.25,
+                 distance_chunk_size: int = 1024):
         super().__init__()
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
         self.commitment_cost = commitment_cost
+        self.distance_chunk_size = validate_chunk_size(distance_chunk_size)
         sim_vq = False  # Placeholder, set as needed
         codebook_normalize = False  # Placeholder, set as needed
         self.embeddings = nn.Embedding(num_embeddings, embedding_dim)
@@ -25,7 +27,7 @@ class VectorQuantizer(nn.Module):
 
     @torch.no_grad()
     def _kmeans_init(self, x) -> None:
-        kmeans_init_(self.embeddings.weight, x=x[:])
+        kmeans_init_(self.embeddings.weight, x=x[:], chunk_size=self.distance_chunk_size)
 
     def forward(self, z_e, mask: Optional[torch.Tensor] = None):
         # z_e: (N, D)
@@ -36,10 +38,7 @@ class VectorQuantizer(nn.Module):
         n_valid = (~mask).sum().item()
         z_e_valid = z_e[~mask]  # (B_valid, D)
         eW = self.out_proj(self.embeddings.weight)
-        z2 = (z_e_valid**2).sum(dim=1, keepdim=True)  # (B_valid,1)
-        e2 = (eW ** 2).sum(dim=1).unsqueeze(0)
-        distances = z2 + e2 - 2.0 * torch.matmul(z_e_valid, eW.t())
-        encoding_indices_valid = torch.argmin(distances, dim=1)  # (B_valid,)
+        encoding_indices_valid = nearest_centroid_indices(z_e_valid, eW, self.distance_chunk_size)
         z_qw = eW[encoding_indices_valid]  # (B_valid, D)
         e_latent_loss = F.mse_loss(z_qw.detach(), z_e_valid)
         q_latent_loss = F.mse_loss(z_qw, z_e_valid.detach())
@@ -60,12 +59,12 @@ class VectorQuantizer(nn.Module):
 
 class ResidualVectorQuantizer(nn.Module):
 
-    def __init__(self, num_e, num_quantizers, e_dim):
+    def __init__(self, num_e, num_quantizers, e_dim, distance_chunk_size=1024):
         super().__init__()
         self.num_e = num_e
         self.e_dim = e_dim
         self.num_quantizers = num_quantizers
-        self.vq_layers = nn.ModuleList([VectorQuantizer(num_e, e_dim, )
+        self.vq_layers = nn.ModuleList([VectorQuantizer(num_e, e_dim, distance_chunk_size=distance_chunk_size)
                                         for i in range(self.num_quantizers) ])
         self.dropout_prob = 0.0
     
@@ -108,6 +107,7 @@ class Quantize__share(nn.Module):
         num_quantizers,
         embed_dim,
         commitment_weight: float = 0.25,
+        distance_chunk_size: int = 1024,
     ) -> None:
         super().__init__()
         # n_embed describes the feature channels, not the residual layers.
@@ -123,10 +123,12 @@ class Quantize__share(nn.Module):
                 raise ValueError(f"{name} must be a positive integer")
         self.K = len(n_embed)
         self.codebook_size = int(n_embed[0])
+        self.distance_chunk_size = validate_chunk_size(distance_chunk_size)
         self.rqs = ResidualVectorQuantizer(
                 num_e=self.codebook_size,
                 num_quantizers=int(num_quantizers),
                 e_dim=int(embed_dim),
+                distance_chunk_size=self.distance_chunk_size,
             )
 
 
