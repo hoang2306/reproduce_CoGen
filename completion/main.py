@@ -39,8 +39,11 @@ def parse_args():
     parser.add_argument('--seed', type=int, default=40, help='random seed')
     parser.add_argument('--vq_warmup_epochs', type=int, default=20, help='RQ epochs optimizing only VQ loss')
     parser.add_argument('--resume', type=bool, default=True, help='resume from checkpoint')
-    parser.add_argument('--num_emb_list', type=int, nargs='+', default=[4096, 4096, 4096, 4096], help='number of embeddings for each embedding space')
+    parser.add_argument('--num_emb_list', type=int, nargs='+', default=[4096, 4096, 4096, 4096],
+                        help='codebook sizes for the feature channels; shared RQ requires all sizes to be equal')
     parser.add_argument('--rq_depth', type=int, default=3, help='number of residual quantization layers')
+    parser.add_argument('--rq_chunk_size', '--rq-chunk-size', type=int, default=1024,
+                        help='maximum vectors per distance block for K-means and VQ lookup; lower to reduce VRAM')
     parser.add_argument('--e_dim', type=int, default=64, help='embedding dimension')
     parser.add_argument('--recon_weight', type=float, default=1.0, help='weight for reconstruction loss')
     parser.add_argument('--vq_weight', type=float, default=0.05, help='weight for vector quantization loss')
@@ -56,6 +59,13 @@ def parse_args():
         type=str,
         default=None,
         help="directory for completion checkpoints and exported RQ artifacts",
+    )
+    parser.add_argument(
+        "--base_checkpoint", "--base-checkpoint",
+        type=str,
+        default=None,
+        help="base checkpoint file for --stage rq; relative paths use the current working directory. "
+             "Defaults to <output_dir>/best_recall_model.pth",
     )
     parser.add_argument(
         "--stage",
@@ -103,6 +113,10 @@ def parse_args():
             print(f"[WARNING] Profile '{profile}' not found in config file. Using default arguments.")
     # 3) final parse: CLI overrides yaml
     args = parser.parse_args()
+    if args.rq_chunk_size < 1:
+        parser.error("--rq_chunk_size must be at least 1")
+    if args.base_checkpoint is not None and args.stage != "rq" and not args.train_vq:
+        parser.error("--base_checkpoint requires --stage rq (or --train_vq)")
     resolve_dataset_args(args, parser, "completion")
 
     if args.output_dir is None:

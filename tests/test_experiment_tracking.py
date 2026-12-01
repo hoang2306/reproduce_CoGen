@@ -379,6 +379,14 @@ class TrackingTests(unittest.TestCase):
         self.assertTrue(any("rq/test/ndcg@80" in row for row in rows))
         self.assertTrue(any(row.get("rq/val/code_collision_rate") == 0.25 for row in rows))
         self.assertTrue(any("base/train/epoch/total_loss" in row for row in rows))
+        for stage in ("base", "rq"):
+            periodic = [row for row in rows if f"{stage}/val/recall@10" in row]
+            self.assertEqual(len(periodic), 2)
+            self.assertTrue(all(f"{stage}/test/recall@10" in row and row["phase"] != "final_test"
+                                for row in periodic))
+            final = [row for row in rows if row["stage"] == stage and row["phase"] == "final_test"]
+            self.assertEqual(len(final), 1)
+            self.assertEqual(self.run.summary[f"{stage}/final/test/recall@10"], 0.5)
         trainer.save_codes.assert_called_once()
 
 

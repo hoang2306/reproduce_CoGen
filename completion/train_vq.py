@@ -45,10 +45,14 @@ class Trainer(object):
 
     def _enter_vq_stage(self):
         # Load best Stage 1 checkpoint (base model without RQ)
-        self._load_checkpoint("best_recall_model.pth", required=True)
+        self._load_checkpoint("best_recall_model.pth", required=True,
+                              checkpoint_path=getattr(self.args, "base_checkpoint", None))
 
         # Reinitialize RQ and bundle pool for Stage 2.
-        self.model.quantize = Quantize__share(self.args.num_emb_list, self.args.rq_depth, self.args.e_dim).to(self.device)
+        self.model.quantize = Quantize__share(
+            self.args.num_emb_list, self.args.rq_depth, self.args.e_dim,
+            distance_chunk_size=getattr(self.args, "rq_chunk_size", 1024),
+        ).to(self.device)
         self.model.bundle_pool = nn.ModuleList([
             TransformerEncoder(conf={
                 "n_layer": 1,
@@ -107,9 +111,10 @@ class Trainer(object):
         self.tracker.optimizer_info(self.optimizer)
         print(f"✅ Optimizer initialized with {len(trainable_params)} trainable parameters.")
 
-    def _load_checkpoint(self, filename="best_recall_model.pth", required=False):
-        ckpt_path = os.path.join(self.output_dir, filename)
-        if os.path.exists(ckpt_path):
+    def _load_checkpoint(self, filename="best_recall_model.pth", required=False, checkpoint_path=None):
+        ckpt_path = (os.path.abspath(os.path.expanduser(checkpoint_path)) if checkpoint_path is not None
+                     else os.path.join(self.output_dir, filename))
+        if os.path.isfile(ckpt_path):
             checkpoint = torch.load(ckpt_path, map_location=self.device)
             if checkpoint.get("selection_split") != "val":
                 raise ValueError(
@@ -123,7 +128,7 @@ class Trainer(object):
         else:
             message = f"No checkpoint found at {ckpt_path}."
             if required:
-                raise FileNotFoundError(message + " Run --stage base before --stage rq.")
+                raise FileNotFoundError(message + " Check --base_checkpoint, or run --stage base before --stage rq.")
             print(f"⚠️ {message} Start training from scratch.")
 
     def _save_checkpoint(self, epoch, filename=None):
@@ -248,6 +253,8 @@ class Trainer(object):
                     evaluation_started = time.perf_counter()
                     metrics["val"] = self.test(dataset.val_loader, use_vq)
                     self._select_checkpoint(metrics["val"], epoch)
+                    # Monitoring only: checkpoint selection above uses val alone.
+                    metrics["test"] = self.test(dataset.test_loader, use_vq)
 
                     for topk in [5, 10, 20, 40, 80]:
                         write_log(os.path.join(self.output_dir, self.metric_path), topk, metrics)
@@ -290,6 +297,8 @@ class Trainer(object):
                     evaluation_started = time.perf_counter()
                     metrics["val"] = self.test(dataset.val_loader, use_vq)
                     self._select_checkpoint(metrics["val"], epoch)
+                    # Monitoring only: checkpoint selection above uses val alone.
+                    metrics["test"] = self.test(dataset.test_loader, use_vq)
 
                     for topk in [5, 10, 20, 40, 80]:
                         write_log(os.path.join(self.output_dir, self.metric_path), topk, metrics)
@@ -321,6 +330,7 @@ class Trainer(object):
         if self.best_epoch is None:
             raise RuntimeError("No validation-selected checkpoint was saved in this stage")
         self._load_checkpoint(self.best_recall_ckpt, required=True)
+        print(f"[{self.tracker.stage}] Final test on best validation checkpoint (epoch {self.best_epoch})")
         started = time.perf_counter()
         metrics = self.test(test_loader, use_vq)
         values = {f"test/{metric}@{topk}": float(value)

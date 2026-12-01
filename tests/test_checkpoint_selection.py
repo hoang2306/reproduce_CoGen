@@ -2,6 +2,7 @@
 
 import ast
 from collections import defaultdict
+from datetime import datetime
 import copy
 import contextlib
 import io
@@ -105,8 +106,9 @@ class CheckpointSelectionTests(unittest.TestCase):
         cls = source_nodes("completion/train_vq.py", {"Trainer"})[0]
         keep = {"train", "_select_checkpoint", "_report_final_test", "_log_evaluation", "_save_checkpoint", "_load_checkpoint"}
         cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in keep]
-        namespace = execute([cls], {"torch": self.torch, "time": time, "math": math, "os": os,
-                                    "json": json, "write_log": lambda *a: None})
+        namespace = execute([cls, *source_nodes("completion/train_vq.py", {"write_log"})],
+                            {"torch": self.torch, "time": time, "math": math, "os": os,
+                             "json": json, "datetime": datetime})
         trainer = namespace["Trainer"]()
         trainer.model, trainer.tracker, trainer.device = self.model, self.tracker, "cpu"
         trainer.optimizer = SimpleNamespace(state_dict=lambda: {})
@@ -137,18 +139,35 @@ class CheckpointSelectionTests(unittest.TestCase):
         dataset = SimpleNamespace(train_loader="train", val_loader="val", test_loader="test")
         return trainer, dataset
 
-    def test_completion_selects_validation_and_tests_restored_model_once_per_stage(self):
+    def test_completion_logs_periodic_test_selects_validation_and_tests_restored_model(self):
         trainer, data = self.completion([(0.2, 0.1), (0.8, 0.5), (0.4, 0.3)])
         trainer.train(data, run_stage1=True, run_stage2=True)
         for stage in ("base", "rq"):
             events = [event for event in self.events if event[0] == stage and event[1] != "export"]
-            self.assertEqual(events, [(stage, "val", 1), (stage, "val", 2), (stage, "val", 3), (stage, "test", 2)])
+            self.assertEqual(events, [(stage, "val", 1), (stage, "test", 1),
+                                      (stage, "val", 2), (stage, "test", 2),
+                                      (stage, "val", 3), (stage, "test", 3), (stage, "test", 2)])
             checkpoint = json.loads((self.folder / ("best_recall_model.pth" if stage == "base" else "best_recall_model_rq.pth")).read_text())
             self.assertEqual(checkpoint["model_state_dict"]["epoch"], 2)
             self.assertEqual(checkpoint["selection_split"], "val")
             self.assertEqual(checkpoint["best_val_recall_10"], 0.8)
+            periodic = [values for current, values, _ in self.tracker.history
+                        if current == stage and "val/recall@10" in values]
+            self.assertEqual(len(periodic), 3)
+            self.assertTrue(all("test/ndcg@80" in values for values in periodic))
+            final = [(values, kwargs) for current, values, kwargs in self.tracker.history
+                     if current == stage and kwargs.get("phase") == "final_test"]
+            self.assertEqual(len(final), 1)
+            self.assertEqual(final[0][0]["test/recall@10"], 0.5)
+            self.assertEqual(final[0][1]["epoch"], 2)
+            self.assertEqual(self.tracker.summaries[f"{stage}/final/test/recall@10"], 0.5)
         self.assertEqual(self.events[-1], ("rq", "export", 2))
         self.assertEqual(self.tracker.summaries["rq/best/val/recall@10"], 0.8)
+        # Periodic test prefers epoch 1, while val selects epoch 2 in both stages.
+        self.assertEqual([checkpoint["model_state_dict"]["epoch"] for checkpoint in self.saved], [1, 2, 1, 2])
+        lines = (self.folder / "metrics.txt").read_text().splitlines()
+        self.assertEqual(sum("Val:" in line for line in lines), 30)
+        self.assertEqual(sum("Test:" in line for line in lines), 40)
 
     def test_completion_tiebreaker_uses_validation_ndcg(self):
         trainer, data = self.completion([(0.5, 0.1), (0.5, 0.3), (0.5, 0.2)])
@@ -160,7 +179,7 @@ class CheckpointSelectionTests(unittest.TestCase):
         trainer, data = self.completion([(0, 0), (0, 0)], interval=10)
         trainer.train(data)
         self.assertEqual(trainer.best_epoch, 2)
-        self.assertEqual(self.events, [("base", "val", 2), ("base", "test", 2)])
+        self.assertEqual(self.events, [("base", "val", 2), ("base", "test", 2), ("base", "test", 2)])
         self.assertEqual(len(self.saved), 1)
 
     def test_completion_first_zero_checkpoint_survives_equal_scores(self):

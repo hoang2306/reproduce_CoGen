@@ -109,7 +109,7 @@ never resets when base switches to RQ. RQ phases distinguish `codebook_init`,
 | Runtime and data | Python/platform/PyTorch/CUDA versions, actual device, users/bundles/items, train/validation/test sizes where available, feature shapes, actual loader workers; generation history/target lengths and input RQ paths |
 | Model | Total, trainable and frozen parameter counts for each stage; parameter and gradient histograms every 100 steps by default |
 | Completion batch and epoch losses | `total_loss`, `optimization_loss`, `b_loss`, `cl_b_loss`, `vq_loss`; warmup optimizes `vq_loss` even when `total_loss` differs |
-| Completion evaluation | Periodic validation Recall/NDCG at 5, 10, 20, 40, 80; one final test evaluation per stage after restoring the best validation checkpoint; RQ code collision rate at evaluation intervals |
+| Completion evaluation | Periodic validation and test Recall/NDCG at 5, 10, 20, 40, 80; an additional final test evaluation per stage after restoring the best validation checkpoint; RQ code collision rate at evaluation intervals |
 | Generation batch and epoch losses | `total_loss`, `cross_entropy`, diagnostic `feature_mse` |
 | Generation evaluation | Initial and periodic validation, then one final test evaluation after restoring the best validation checkpoint; item precision/recall and bundle Precision/Recall/NDCG/MRR, mean Jaccard and the existing diversity score at 1 and 5, averaged over valid users (fractions, not percentages) |
 | Optimization and performance | Per-group learning rate, weight decay, epsilon, Adam betas; gradient/parameter L2 norms before the update; batch duration, batch sample count and samples/sec; epoch/evaluation duration and RQ initialization/collision-check duration |
@@ -124,8 +124,15 @@ with `generation/feature_mse_optimization_weight=0.0` in config.
 Checkpoint selection uses **validation only**: completion uses validation
 Recall@10 with validation NDCG@10 as a tiebreaker; generation uses validation
 item recall. W&B records these as `best/val/...` and `checkpoint/selection_metric`.
-Test results are logged only for the restored selected model, with phase
-`final_test` and summary keys `final/test/...`. They never affect saving.
+Completion logs both validation and test at each `--val_epoch` interval and at
+the last epoch, using the current epoch's model. Test scores are for monitoring
+only and never affect checkpoint saving. Use `--val_epoch 1` to log both every
+epoch (default interval: 2 epochs). Both splits appear in console, `metric.txt`,
+and W&B under `base/val/...`, `base/test/...`, `rq/val/...`, and `rq/test/...`.
+After each completion stage, the best validation checkpoint is restored and
+test is evaluated again, with phase `final_test` and summary keys `final/test/...`.
+Generation still evaluates validation periodically, with test run only at the
+end after restoring its selected checkpoint.
 
 The first finite validation result is saved even if its score is zero, and the
 last epoch always includes validation even outside the `--val_epoch` interval.
@@ -196,6 +203,44 @@ Train RQ and export codes:
 ```bash
 python completion/main.py --name ifashion --stage rq 
 ```
+
+To load a base checkpoint attached as a read-only Kaggle input while writing
+RQ results to a separate writable folder:
+
+```bash
+!python completion/main.py --name ifashion --stage rq --data_path "/kaggle/input/YOUR-DATASET" --base_checkpoint "/kaggle/input/YOUR-BASE-MODEL/best_recall_model.pth" --output_dir "/kaggle/working/ifashion-rq"
+```
+
+`--base_checkpoint` (alias `--base-checkpoint`) accepts a base-stage checkpoint
+file with `model_state_dict`, `epoch`, and `selection_split="val"`, as saved by
+completion on this branch. Older test-selected or unmarked checkpoints must be
+retrained with validation selection. Relative paths
+are resolved from the current working directory; `~` is supported. If omitted,
+RQ loads `<output_dir>/best_recall_model.pth` exactly as before. An explicit
+missing path raises an error rather than falling back to another checkpoint.
+The input checkpoint is only read; RQ checkpoints, exported codes and default
+W&B logs use `--output_dir`. W&B records the loaded checkpoint path and epoch.
+This option is for `--stage rq` (including the legacy `--train_vq` alias);
+`--stage all` uses the base checkpoint produced by its own first stage.
+
+For shared RQ, `--num_emb_list 4096 4096 4096 4096` describes the four feature
+channels, all using a shared codebook of size 4096 at each residual layer.
+`--rq_depth` independently controls the number of residual layers; it does not
+have to equal the number of feature channels. Unequal channel codebook sizes
+are rejected because this model shares one RQ stack across channels.
+
+RQ distance searches (K-means initialization, training and item-code export)
+use blocks of `--rq_chunk_size 1024` vectors by default. They do not build
+the `[vectors, centroids, embedding_dim]` broadcast tensor. With 4096 centroids
+and float32, each distance block is about 16 MiB instead of the approximately
+11.72 GiB broadcast needed for 12,000 vectors and 64 dimensions. Other model
+and training tensors still use additional memory.
+
+For less free VRAM on Kaggle, add `--rq_chunk_size 256` to the same RQ command
+(about 4 MiB per distance block). This keeps the codebook size, RQ depth and
+training batch size unchanged. Checkpoint tensor shapes are unchanged, so
+existing validation-selected base checkpoints can be reused. W&B records the
+chunk size in config.
 
 Train generation:
 
