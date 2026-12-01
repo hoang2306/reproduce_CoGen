@@ -176,6 +176,23 @@ Train RQ and export codes:
 python completion/main.py --name ifashion --stage rq 
 ```
 
+To load a base checkpoint attached as a read-only Kaggle input while writing
+RQ results to a separate writable folder:
+
+```bash
+!python completion/main.py --name ifashion --stage rq --data_path "/kaggle/input/YOUR-DATASET" --base_checkpoint "/kaggle/input/YOUR-BASE-MODEL/best_recall_model.pth" --output_dir "/kaggle/working/ifashion-rq"
+```
+
+`--base_checkpoint` (alias `--base-checkpoint`) accepts a base-stage checkpoint
+file with `model_state_dict` and `epoch`, as saved by completion. Relative paths
+are resolved from the current working directory; `~` is supported. If omitted,
+RQ loads `<output_dir>/best_recall_model.pth` exactly as before. An explicit
+missing path raises an error rather than falling back to another checkpoint.
+The input checkpoint is only read; RQ checkpoints, exported codes and default
+W&B logs use `--output_dir`. W&B records the loaded checkpoint path and epoch.
+This option is for `--stage rq` (including the legacy `--train_vq` alias);
+`--stage all` uses the base checkpoint produced by its own first stage.
+
 Train generation:
 
 ```bash

@@ -150,6 +150,32 @@ class DatasetSourceTests(unittest.TestCase):
         self.assertEqual(args.dataset_dir, str(folder))
         self.assertEqual(source.artifact_path(args, args.item_ids_file), str(self.root / "export" / "item_ids.pt"))
 
+    def test_base_checkpoint_cli_is_independent_of_output_dir(self):
+        folder = self.dataset("ifashion")
+        default = self.parse_training_args("completion", ["--data_path", str(folder), "--stage", "rq"])
+        self.assertIsNone(default.base_checkpoint)
+        checkpoint = str(self.root / "input-models" / "custom-base.pth")
+        output = str(self.root / "rq-output")
+        args = self.parse_training_args("completion", [
+            "--data_path", str(folder), "--stage", "rq", "--base_checkpoint", checkpoint, "--output_dir", output,
+        ])
+        self.assertEqual(args.base_checkpoint, checkpoint)
+        self.assertEqual(args.output_dir, output)
+
+    def test_base_checkpoint_cli_overrides_yaml_and_supports_legacy_rq(self):
+        folder = self.dataset("ifashion")
+        config = self.root / "custom.yaml"
+        config.write_text(yaml.safe_dump({"ifashion": {"base_checkpoint": "from-yaml.pth"}}))
+        args = self.parse_training_args("completion", [
+            "--data_path", str(folder), "--train_vq", "--config", str(config), "--base-checkpoint", "from-cli.pth",
+        ])
+        self.assertEqual(args.base_checkpoint, "from-cli.pth")
+
+    def test_base_checkpoint_rejects_base_and_all_stages(self):
+        for stage in ("base", "all"):
+            with self.subTest(stage=stage), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.parse_training_args("completion", ["--stage", stage, "--base_checkpoint", "model.pth"])
+
     def test_artifact_generated_then_dataset_fallback(self):
         args = SimpleNamespace(dataset_dir=str(self.root / "input"), name="ifashion", remote_dataset=True,
                                item_ids_file="pt/item_ids.pt", rq_dir=None)

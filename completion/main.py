@@ -58,6 +58,13 @@ def parse_args():
         help="directory for completion checkpoints and exported RQ artifacts",
     )
     parser.add_argument(
+        "--base_checkpoint", "--base-checkpoint",
+        type=str,
+        default=None,
+        help="base checkpoint file for --stage rq; relative paths use the current working directory. "
+             "Defaults to <output_dir>/best_recall_model.pth",
+    )
+    parser.add_argument(
         "--stage",
         type=str,
         default="base",
@@ -103,6 +110,8 @@ def parse_args():
             print(f"[WARNING] Profile '{profile}' not found in config file. Using default arguments.")
     # 3) final parse: CLI overrides yaml
     args = parser.parse_args()
+    if args.base_checkpoint is not None and args.stage != "rq" and not args.train_vq:
+        parser.error("--base_checkpoint requires --stage rq (or --train_vq)")
     resolve_dataset_args(args, parser, "completion")
 
     if args.output_dir is None:
