@@ -83,13 +83,13 @@ class DMBR(nn.Module):
 
     @torch.no_grad()
     def vq_initialization(self):
-        fused,_ = self.encoder.forward_all()
+        fused = self.encoder.forward_all()
         self.quantize.vq_init(fused)
 
     @torch.no_grad()
     def get_indices(self):
         self.eval()
         with torch.no_grad():
-            fused,_ = self.encoder.forward_all()
+            fused = self.encoder.forward_all()
             quantized, ids, _ = self.quantize(fused)
         return quantized, ids

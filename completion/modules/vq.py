@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional
+from numbers import Integral
 from .utility import L2NormalizationLayer
 from .kmeans import kmeans_init_
 
@@ -109,11 +110,23 @@ class Quantize__share(nn.Module):
         commitment_weight: float = 0.25,
     ) -> None:
         super().__init__()
+        # n_embed describes the feature channels, not the residual layers.
+        # All channels use the same RQ stack, whose embeddings need one size.
+        if not isinstance(n_embed, (list, tuple)) or not n_embed:
+            raise ValueError("n_embed must be a non-empty list of codebook sizes, one per feature channel")
+        if any(isinstance(size, bool) or not isinstance(size, Integral) or size <= 0 for size in n_embed):
+            raise ValueError("Each codebook size in n_embed must be a positive integer")
+        if len(set(n_embed)) != 1:
+            raise ValueError("Shared RQ requires the same codebook size for every feature channel")
+        for name, value in (("num_quantizers", num_quantizers), ("embed_dim", embed_dim)):
+            if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
         self.K = len(n_embed)
+        self.codebook_size = int(n_embed[0])
         self.rqs = ResidualVectorQuantizer(
-                num_e=n_embed,
-                num_quantizers  = num_quantizers,
-                e_dim=embed_dim,
+                num_e=self.codebook_size,
+                num_quantizers=int(num_quantizers),
+                e_dim=int(embed_dim),
             )
 
 

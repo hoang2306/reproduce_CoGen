@@ -193,6 +193,12 @@ W&B logs use `--output_dir`. W&B records the loaded checkpoint path and epoch.
 This option is for `--stage rq` (including the legacy `--train_vq` alias);
 `--stage all` uses the base checkpoint produced by its own first stage.
 
+For shared RQ, `--num_emb_list 4096 4096 4096 4096` describes the four feature
+channels, all using a shared codebook of size 4096 at each residual layer.
+`--rq_depth` independently controls the number of residual layers; it does not
+have to equal the number of feature channels. Unequal channel codebook sizes
+are rejected because this model shares one RQ stack across channels.
+
 Train generation:
 
 ```bash

@@ -39,7 +39,8 @@ def parse_args():
     parser.add_argument('--seed', type=int, default=40, help='random seed')
     parser.add_argument('--vq_warmup_epochs', type=int, default=20, help='RQ epochs optimizing only VQ loss')
     parser.add_argument('--resume', type=bool, default=True, help='resume from checkpoint')
-    parser.add_argument('--num_emb_list', type=int, nargs='+', default=[4096, 4096, 4096, 4096], help='number of embeddings for each embedding space')
+    parser.add_argument('--num_emb_list', type=int, nargs='+', default=[4096, 4096, 4096, 4096],
+                        help='codebook sizes for the feature channels; shared RQ requires all sizes to be equal')
     parser.add_argument('--rq_depth', type=int, default=3, help='number of residual quantization layers')
     parser.add_argument('--e_dim', type=int, default=64, help='embedding dimension')
     parser.add_argument('--recon_weight', type=float, default=1.0, help='weight for reconstruction loss')
